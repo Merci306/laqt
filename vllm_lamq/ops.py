@@ -1,8 +1,28 @@
+import os
 import torch
 from . import _C
 
-RTR3_GEMV_MAX_M = 8
-RTR3_DEQUANT_MAX_ELEMS = 33_554_432  # 64 MB BF16/FP16 workspace cap
+_ENV_MAX_M = os.environ.get("LAMQ_RTR3_GEMV_MAX_M")
+_MAX_M_CACHE: dict[int, int] = {}
+
+
+def _get_rtr3_gemv_max_m(device: torch.device) -> int:
+    if _ENV_MAX_M is not None:
+        return int(_ENV_MAX_M)
+    idx = device.index or 0
+    if idx not in _MAX_M_CACHE:
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        _MAX_M_CACHE[idx] = 16 if sms > 96 else 8
+    return _MAX_M_CACHE[idx]
+_DEQUANT_CAP_CACHE: dict[int, int] = {}
+
+
+def _get_dequant_max_elems(device: torch.device) -> int:
+    idx = device.index or 0
+    if idx not in _DEQUANT_CAP_CACHE:
+        total_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+        _DEQUANT_CAP_CACHE[idx] = 67_108_864 if total_gb >= 20.0 else 33_554_432
+    return _DEQUANT_CAP_CACHE[idx]
 
 
 @torch.library.custom_op("lamq::rht128", mutates_args=("out",))
@@ -45,12 +65,13 @@ def rtr3_matmul(
     K = x.shape[1]
     if x.shape[0] == 0 or N == 0:
         return
-    if N * K <= RTR3_DEQUANT_MAX_ELEMS:
+    max_elems = _get_dequant_max_elems(x.device)
+    if N * K <= max_elems:
         w_deq = torch.empty((N, K), device=x.device, dtype=x.dtype)
         _C.rtr3_dequant_forward(codes, scales, lut, w_deq)
         torch.mm(x, w_deq.t(), out=out)
     else:
-        chunk_n = max(64, (RTR3_DEQUANT_MAX_ELEMS // K // 64) * 64)
+        chunk_n = max(64, (max_elems // K // 64) * 64)
         w_buf = torch.empty((chunk_n, K), device=x.device, dtype=x.dtype)
         for n0 in range(0, N, chunk_n):
             n1 = min(n0 + chunk_n, N)
@@ -68,7 +89,7 @@ def _(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut: torch.Ten
 def rtr3_linear(
     x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut: torch.Tensor, out: torch.Tensor
 ) -> None:
-    if x.shape[0] <= RTR3_GEMV_MAX_M:
+    if x.shape[0] <= _get_rtr3_gemv_max_m(x.device):
         _C.rtr3_gemv_forward(x, codes, scales, lut, out)
     else:
         rtr3_matmul(x, codes, scales, lut, out)

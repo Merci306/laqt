@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, copy, inspect, json, time
+import argparse, copy, gc, importlib.util, inspect, json, time
 from pathlib import Path
 import torch
 from datasets import load_dataset
@@ -13,56 +13,82 @@ class _Stop(Exception):
     pass
 
 
+def _clone_obj(v):
+    if torch.is_tensor(v):
+        return v.detach().clone()
+    if isinstance(v, tuple):
+        return tuple(_clone_obj(t) for t in v)
+    if isinstance(v, list):
+        return [_clone_obj(t) for t in v]
+    if isinstance(v, dict):
+        return {k: _clone_obj(val) for k, val in v.items()}
+    return v
+
+
 def make_signs(K: int, seed: int, device: torch.device) -> torch.Tensor:
     g = torch.Generator(device="cpu").manual_seed(seed)
     return (torch.randint(0, 2, (K,), generator=g) * 2 - 1).to(device=device, dtype=torch.float32)
 
 
 @torch.no_grad()
-def build_hinv_psd(H_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    K = H_rot.shape[0]
-    Hf = 0.5 * (H_rot.float() + H_rot.float().t())
-    dead = torch.diag(Hf) <= 0
-    Hf[dead, dead] = 1.0
-    mean_diag = float(torch.diag(Hf).mean().clamp(min=1e-6))
-    eye = torch.eye(K, dtype=torch.float32, device=H_rot.device)
-    for ratio in (0.01, 0.05, 0.1, 0.5):
-        L, info1 = torch.linalg.cholesky_ex(Hf + (ratio * mean_diag) * eye)
-        if int(info1) != 0:
-            continue
-        Hi = torch.cholesky_inverse(L)
-        Hi = 0.5 * (Hi + Hi.t())
-        U, info2 = torch.linalg.cholesky_ex(Hi, upper=True)
-        if int(info2) == 0 and torch.isfinite(U).all():
-            return U, dead
-    Hd = Hf.cpu().double()
-    eye_d = torch.eye(K, dtype=torch.float64)
-    for ratio in (0.05, 0.2, 1.0):
-        L, info1 = torch.linalg.cholesky_ex(Hd + (ratio * mean_diag) * eye_d)
-        if int(info1) != 0:
-            continue
-        Hi = torch.cholesky_inverse(L)
-        Hi = 0.5 * (Hi + Hi.t())
-        U, info2 = torch.linalg.cholesky_ex(Hi, upper=True)
-        if int(info2) == 0 and torch.isfinite(U).all():
-            return U.float().to(H_rot.device), dead
-    raise RuntimeError(f"Cholesky failed for K={K}")
+def compute_qep_sol(H_sym: torch.Tensor, H_rq: torch.Tensor, lam: float = 0.1) -> torch.Tensor | None:
+    H_rq.sub_(H_sym)
+    A = H_sym.clone()
+    reg = lam * float(A.diagonal().mean().clamp(min=1e-6))
+    A.diagonal().add_(reg)
+    L, info = torch.linalg.cholesky_ex(A)
+    del A
+    if int(info) != 0:
+        del L
+        return None
+    sol = torch.cholesky_solve(H_rq.t(), L).t()
+    del L
+    if not torch.isfinite(sol).all():
+        del sol
+        return None
+    return sol
 
 
 @torch.no_grad()
-def build_qep_matrix(H_qq: torch.Tensor, H_rq: torch.Tensor, alpha: float = 0.5, lam: float = 0.1) -> torch.Tensor:
-    K = H_qq.shape[0]
-    Hf = 0.5 * (H_qq.float() + H_qq.float().t())
-    D = H_rq.float() - Hf  # (X_r - X_q)^T X_q / n_tok
-    eye = torch.eye(K, dtype=torch.float32, device=Hf.device)
-    reg = lam * float(torch.diag(Hf).mean().clamp(min=1e-6))
-    try:
-        sol = torch.linalg.solve(Hf + reg * eye, D.t()).t()
-        if not torch.isfinite(sol).all():
-            return eye
-        return eye + alpha * sol
-    except RuntimeError:
-        return eye
+def build_hinv_psd(H_sym: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    K = H_sym.shape[0]
+    dead = H_sym.diagonal() <= 0
+    if dead.any():
+        H_sym[dead, dead] = 1.0
+    mean_diag = float(H_sym.diagonal().mean().clamp(min=1e-6))
+    for ratio in (0.01, 0.05, 0.1, 0.5):
+        A = H_sym.clone()
+        A.diagonal().add_(ratio * mean_diag)
+        L, info1 = torch.linalg.cholesky_ex(A)
+        del A
+        if int(info1) != 0:
+            del L
+            continue
+        Hi = torch.cholesky_inverse(L)
+        del L
+        Hi_sym = 0.5 * (Hi + Hi.t())
+        del Hi
+        U, info2 = torch.linalg.cholesky_ex(Hi_sym, upper=True)
+        del Hi_sym
+        if int(info2) == 0 and torch.isfinite(U).all():
+            return U, dead
+        del U
+
+    Hd = H_sym.cpu().double()
+    for ratio in (0.05, 0.2, 1.0):
+        A = Hd.clone()
+        A.diagonal().add_(ratio * mean_diag)
+        L, info1 = torch.linalg.cholesky_ex(A)
+        del A
+        if int(info1) != 0:
+            continue
+        Hi = torch.cholesky_inverse(L)
+        del L
+        Hi = 0.5 * (Hi + Hi.t())
+        U, info2 = torch.linalg.cholesky_ex(Hi, upper=True)
+        if int(info2) == 0 and torch.isfinite(U).all():
+            return U.float().to(H_sym.device), dead
+    raise RuntimeError(f"Cholesky failed for K={K}")
 
 
 @torch.no_grad()
@@ -96,26 +122,29 @@ def run_layer(layer, h, a_rest, k_rest):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
+    ap.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct")
     ap.add_argument("--out", required=True)
     ap.add_argument("--calib-windows", type=int, default=64)
     ap.add_argument("--calib-len", type=int, default=512)
-    ap.add_argument("--chunk", type=int, default=8)
+    ap.add_argument("--chunk", type=int, default=4)
     ap.add_argument("--cross-alpha", type=float, default=0.5)
-    ap.add_argument("--fmt", choices=["marlin4", "rtr3"], default="marlin4")
+    ap.add_argument("--fmt", choices=["marlin4", "rtr3"], default="rtr3")
     args = ap.parse_args()
 
     t_all = time.perf_counter()
     dev = torch.device("cuda:0")
     dtype = torch.bfloat16
-    print(f"[1/4] Loading {args.model} & WikiText-2 train ({args.calib_windows} x {args.calib_len}) ...")
+    torch.cuda.set_device(dev)
+    _ = torch.empty(1, device=dev)
+    torch.cuda.reset_peak_memory_stats(dev)
+
+    print(f"[1/4] Loading {args.model} (CPU) & WikiText-2 train ({args.calib_windows} x {args.calib_len}) ...")
     tok = AutoTokenizer.from_pretrained(args.model)
-    load_kw = (
-        {"dtype": dtype}
-        if "dtype" in inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
-        else {"torch_dtype": dtype}
-    )
-    model = AutoModelForCausalLM.from_pretrained(args.model, device_map="cpu", **load_kw).eval()
+    sig_params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
+    load_kw = {"dtype": dtype} if "dtype" in sig_params else {"torch_dtype": dtype}
+    if importlib.util.find_spec("accelerate") is not None:
+        load_kw["low_cpu_mem_usage"] = True
+    model = AutoModelForCausalLM.from_pretrained(args.model, **load_kw).eval()
 
     text = "\n\n".join(load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")["text"])
     ids = tok(text, return_tensors="pt").input_ids[0]
@@ -123,19 +152,19 @@ def main():
     calib = torch.stack([ids[s : s + args.calib_len] for s in starts])
     chunks = [calib[i : i + args.chunk] for i in range(0, len(calib), args.chunk)]
 
-    print("[2/4] Capturing layer-0 inputs & rotary metadata ...")
-    model.to(dev)
-    hq, layer_a, layer_kw = [], None, None
-    cap = {}
+    print("[2/4] Capturing layer-0 inputs (partial GPU placement) ...")
+    model.model.embed_tokens.to(dev)
+    if hasattr(model.model, "rotary_emb"):
+        model.model.rotary_emb.to(dev)
+    model.model.layers[0].to(dev)
+
+    hq, cap = [], {}
 
     def grab_l0(m, a, kw):
         cap["h"] = (a[0] if a else kw["hidden_states"]).detach().cpu().clone()
         if "a" not in cap:
-            cap["a"] = tuple(v.detach().clone() if torch.is_tensor(v) else v for v in a[1:])
-            cap["kw"] = {
-                k: (tuple(t.detach().clone() for t in v) if isinstance(v, tuple) else (v.detach().clone() if torch.is_tensor(v) else v))
-                for k, v in kw.items() if k != "hidden_states"
-            }
+            cap["a"] = _clone_obj(a[1:])
+            cap["kw"] = {k: _clone_obj(v) for k, v in kw.items() if k != "hidden_states"}
         raise _Stop()
 
     hk = model.model.layers[0].register_forward_pre_hook(grab_l0, with_kwargs=True)
@@ -148,7 +177,11 @@ def main():
     hk.remove()
     layer_a, layer_kw = cap["a"], cap["kw"]
     hr = [h.clone() for h in hq]
-    model.to("cpu")
+
+    model.model.embed_tokens.to("cpu")
+    if hasattr(model.model, "rotary_emb"):
+        model.model.rotary_emb.to("cpu")
+    model.model.layers[0].to("cpu")
     torch.cuda.empty_cache()
 
     lut_f16 = fit_rtr3_lut(device=dev) if args.fmt == "rtr3" else None
@@ -217,23 +250,39 @@ def main():
                     torch.ops.lamq.rht128(grab["q"], signs, xq_rot)
                     torch.ops.lamq.rht128(grab["r"], signs, xr_rot)
                     xq_f, xr_f = xq_rot.float(), xr_rot.float()
-                    H_qq += xq_f.t() @ xq_f
-                    H_rq += xr_f.t() @ xq_f
+                    H_qq.addmm_(xq_f.t(), xq_f)
+                    H_rq.addmm_(xr_f.t(), xq_f)
                     n_tok += xq_f.shape[0]
+                    del grab, xq_rot, xr_rot, xq_f, xr_f
 
-            H_qq /= n_tok
-            H_rq /= n_tok
-            hinv_pack = build_hinv_psd(H_qq)
-            M_qep = build_qep_matrix(H_qq, H_rq, alpha=args.cross_alpha, lam=0.1) if args.cross_alpha > 0 else None
+            H_qq.div_(n_tok)
+            H_rq.div_(n_tok)
+            H_sym = 0.5 * (H_qq + H_qq.t())
+            del H_qq
+
+            sol = compute_qep_sol(H_sym, H_rq, lam=0.1) if args.cross_alpha > 0 else None
+            del H_rq
+
+            W_targets: dict[str, torch.Tensor] = {}
+            with torch.no_grad():
+                for sn, mod in valid:
+                    W_bf = mod.weight.data.to(dtype).contiguous()
+                    W_rot_bf = torch.empty_like(W_bf)
+                    torch.ops.lamq.rht128(W_bf, signs, W_rot_bf)
+                    W_f = W_rot_bf.float()
+                    W_targets[sn] = (W_f + args.cross_alpha * (W_f @ sol)) if sol is not None else W_f
+                    del W_bf, W_rot_bf
+            del sol
+            torch.cuda.empty_cache()
+
+            hinv_pack = build_hinv_psd(H_sym)
+            del H_sym
+            torch.cuda.empty_cache()
 
             with torch.no_grad():
                 for sn, mod in valid:
                     full_name = f"model.layers.{li}.{sn}"
-                    W_bf = mod.weight.data.to(dtype).contiguous()
-                    W_rot_bf = torch.empty_like(W_bf)
-                    torch.ops.lamq.rht128(W_bf, signs, W_rot_bf)
-                    W_target = W_rot_bf.float() @ M_qep if M_qep is not None else W_rot_bf.float()
-
+                    W_target = W_targets.pop(sn)
                     if args.fmt == "marlin4":
                         q_pack2, scales, w_rot_q = quantize_rot_ldlq(W_target, hinv_pack, dtype)
                         out_tensors[f"{full_name}.qweight"] = q_pack2.cpu().contiguous()
@@ -247,12 +296,13 @@ def main():
                         out_tensors[f"{full_name}.rtr3_lut"] = lut_f16.cpu().contiguous()
                     quantized_names.add(full_name)
 
-                    # 写回反量化权重，让后续子层与下一层看到真实量化激活流
                     w_rec = torch.empty_like(w_rot_q)
                     torch.ops.lamq.rht128(w_rot_q, ones, w_rec)
                     mod.weight.data.copy_((w_rec.float() * signs).to(dtype))
+                    del W_target, w_rot_q, w_rec
 
-            del H_qq, H_rq, hinv_pack, M_qep
+            del hinv_pack, W_targets, signs
+            torch.cuda.empty_cache()
 
         with torch.no_grad():
             for c in range(len(chunks)):
@@ -260,10 +310,23 @@ def main():
                 hr[c] = run_layer(L_ref, hr[c].to(dev), layer_a, layer_kw).cpu()
 
         layer.to("cpu")
+        for subnames, _ in stages_spec:
+            for sn in subnames:
+                if f"model.layers.{li}.{sn}" in quantized_names:
+                    layer.get_submodule(sn).weight = torch.nn.Parameter(torch.empty(0), requires_grad=False)
         del L_ref
         torch.cuda.empty_cache()
-        if (li + 1) % 7 == 0 or li == len(model.model.layers) - 1:
-            print(f"  -> layer {li + 1}/{len(model.model.layers)} done ({time.perf_counter() - t_l:.1f}s/layer)", flush=True)
+        if (li + 1) % 4 == 0 or li == len(model.model.layers) - 1:
+            peak_gb = torch.cuda.max_memory_allocated(dev) / 1e9
+            print(
+                f"  -> layer {li + 1:2d}/{len(model.model.layers)} done "
+                f"({time.perf_counter() - t_l:.1f}s/layer, peak VRAM {peak_gb:.2f} GB)",
+                flush=True,
+            )
+
+    del hq, hr, layer_a, layer_kw, ones_cache
+    gc.collect()
+    torch.cuda.empty_cache()
 
     print("[4/4] Saving checkpoint ...")
     out_dir = Path(args.out)

@@ -39,28 +39,32 @@ def _get_lamq_linear_methods():
     if _LAMQ_METHODS_CACHE is not None:
         return _LAMQ_METHODS_CACHE
 
-    from vllm import _custom_ops as ops
-    from vllm.scalar_type import scalar_types
     from vllm.model_executor.layers.linear import LinearMethodBase
-    from vllm.model_executor.layers.quantization.utils import marlin_utils as mu
     from vllm.model_executor.utils import set_weight_attrs
     import vllm_lamq.ops  # noqa: F401
 
-    def _get_workspace(dev: torch.device) -> torch.Tensor:
-        if dev not in _WORKSPACE_CACHE:
-            if hasattr(mu, "marlin_make_workspace_new"):
-                _WORKSPACE_CACHE[dev] = mu.marlin_make_workspace_new(dev)
-            else:
-                sms = torch.cuda.get_device_properties(dev).multi_processor_count
-                _WORKSPACE_CACHE[dev] = torch.zeros(sms * 4, dtype=torch.int32, device=dev)
-        return _WORKSPACE_CACHE[dev]
-
     class LAMQLinearMethod(LinearMethodBase):
         def __init__(self, quant_config: LookAtMyQuantConfig):
+            from vllm import _custom_ops as ops
+            from vllm.model_executor.layers.quantization.utils import marlin_utils as mu
+            from vllm.scalar_type import scalar_types
+
             self.cfg = quant_config
+            self._ops = ops
+            self._mu = mu
+            self._uint4b8 = scalar_types.uint4b8
             self._marlin_params = list(inspect.signature(ops.marlin_gemm).parameters.items())
             self._repack_sig = set(inspect.signature(ops.gptq_marlin_repack).parameters.keys())
             self.workspace: Optional[torch.Tensor] = None
+
+        def _get_workspace(self, dev: torch.device) -> torch.Tensor:
+            if dev not in _WORKSPACE_CACHE:
+                if hasattr(self._mu, "marlin_make_workspace_new"):
+                    _WORKSPACE_CACHE[dev] = self._mu.marlin_make_workspace_new(dev)
+                else:
+                    sms = torch.cuda.get_device_properties(dev).multi_processor_count
+                    _WORKSPACE_CACHE[dev] = torch.zeros(sms * 4, dtype=torch.int32, device=dev)
+            return _WORKSPACE_CACHE[dev]
 
         def create_weights(
             self,
@@ -80,15 +84,11 @@ def _get_lamq_linear_methods():
             layer.K = K
             layer.params_dtype = params_dtype
 
-            qweight = torch.nn.Parameter(
-                torch.empty((N, K // 2), dtype=torch.uint8), requires_grad=False
-            )
+            qweight = torch.nn.Parameter(torch.empty((N, K // 2), dtype=torch.uint8), requires_grad=False)
             scales = torch.nn.Parameter(
                 torch.empty((N, K // self.cfg.group_size), dtype=params_dtype), requires_grad=False
             )
-            rht_signs = torch.nn.Parameter(
-                torch.ones((K,), dtype=torch.float32), requires_grad=False
-            )
+            rht_signs = torch.nn.Parameter(torch.ones((K,), dtype=torch.float32), requires_grad=False)
 
             row_loader = _make_lamq_loader(output_partition_sizes, is_shared_input=False)
             sign_loader = _make_lamq_loader(output_partition_sizes, is_shared_input=True)
@@ -102,7 +102,7 @@ def _get_lamq_linear_methods():
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             dev = layer.qweight.device
-            self.workspace = _get_workspace(dev)
+            self.workspace = self._get_workspace(dev)
             N, K = layer.N, layer.K
 
             q_u8 = torch.empty((N, K), dtype=torch.uint8, device=dev)
@@ -115,11 +115,11 @@ def _get_lamq_linear_methods():
 
             perm = torch.empty(0, dtype=torch.int32, device=dev)
             marlin_q = (
-                ops.gptq_marlin_repack(qw.contiguous(), K, N, 4)
+                self._ops.gptq_marlin_repack(qw.contiguous(), K, N, 4)
                 if "perm" not in self._repack_sig
-                else ops.gptq_marlin_repack(qw.contiguous(), perm, K, N, 4)
+                else self._ops.gptq_marlin_repack(qw.contiguous(), perm, K, N, 4)
             )
-            marlin_s = mu.marlin_permute_scales(
+            marlin_s = self._mu.marlin_permute_scales(
                 layer.scales.data.t().contiguous(),
                 size_k=K,
                 size_n=N,
@@ -154,7 +154,7 @@ def _get_lamq_linear_methods():
                 "g_idx": None,
                 "perm": None,
                 "workspace": self.workspace,
-                "b_q_type": scalar_types.uint4b8,
+                "b_q_type": self._uint4b8,
                 "size_m": x_rot.shape[0],
                 "size_n": layer.N,
                 "size_k": layer.K,
@@ -168,7 +168,7 @@ def _get_lamq_linear_methods():
                 for name, param in self._marlin_params
                 if name in mapping or param.default is inspect.Parameter.empty
             }
-            out = ops.marlin_gemm(**kwargs)
+            out = self._ops.marlin_gemm(**kwargs)
             if bias is not None:
                 out = out + bias
             return out.reshape(*orig_shape[:-1], layer.N)
@@ -196,18 +196,10 @@ def _get_lamq_linear_methods():
             layer.K = K
             layer.params_dtype = params_dtype
 
-            qweight = torch.nn.Parameter(
-                torch.empty((N, wpr), dtype=torch.int32), requires_grad=False
-            )
-            scales = torch.nn.Parameter(
-                torch.empty((N,), dtype=torch.float16), requires_grad=False
-            )
-            rht_signs = torch.nn.Parameter(
-                torch.ones((K,), dtype=torch.float32), requires_grad=False
-            )
-            rtr3_lut = torch.nn.Parameter(
-                torch.zeros((4096,), dtype=torch.float16), requires_grad=False
-            )
+            qweight = torch.nn.Parameter(torch.empty((N, wpr), dtype=torch.int32), requires_grad=False)
+            scales = torch.nn.Parameter(torch.empty((N,), dtype=torch.float16), requires_grad=False)
+            rht_signs = torch.nn.Parameter(torch.ones((K,), dtype=torch.float32), requires_grad=False)
+            rtr3_lut = torch.nn.Parameter(torch.zeros((4096,), dtype=torch.float16), requires_grad=False)
 
             row_loader = _make_lamq_loader(output_partition_sizes, is_shared_input=False)
             shared_loader = _make_lamq_loader(output_partition_sizes, is_shared_input=True)
@@ -286,14 +278,18 @@ class LookAtMyQuantConfig(QuantizationConfig):
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
-        from vllm.model_executor.layers.vocab_parallel_embedding import (
-            ParallelLMHead,
-            UnquantizedEmbeddingMethod,
-            VocabParallelEmbedding,
-        )
 
-        if isinstance(layer, (VocabParallelEmbedding, ParallelLMHead)):
-            return UnquantizedEmbeddingMethod()
+        try:
+            from vllm.model_executor.layers.vocab_parallel_embedding import (
+                ParallelLMHead,
+                UnquantizedEmbeddingMethod,
+                VocabParallelEmbedding,
+            )
+            if isinstance(layer, (VocabParallelEmbedding, ParallelLMHead)):
+                return UnquantizedEmbeddingMethod()
+        except Exception:
+            pass
+
         if isinstance(layer, LinearBase):
             if any(
                 prefix == ign or prefix.endswith("." + ign) or ign in prefix
@@ -321,9 +317,12 @@ def register():
     if "lookatmyquant" not in QUANTIZATION_METHODS:
         register_quantization_config("lookatmyquant")(LookAtMyQuantConfig)
     qm_lit = getattr(qmod, "QuantizationMethods", None)
-    args = typing.get_args(qm_lit)
+    args = typing.get_args(qm_lit) if qm_lit is not None else ()
     if args and "lookatmyquant" not in args:
-        qmod.QuantizationMethods = typing.Literal[(*args, "lookatmyquant")]
+        try:
+            qmod.QuantizationMethods = typing.Literal[(*args, "lookatmyquant")]
+        except Exception:
+            pass
 
 
 register()

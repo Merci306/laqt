@@ -1,3 +1,5 @@
-from .ops import rht128
+import torch  # noqa: F401 - ensure libc10/libtorch are loaded before _C
+from . import _C
+from .ops import rht128, rtr3_dequant, rtr3_gemv, rtr3_linear, rtr3_matmul
 
-__all__ = ["rht128"]
+__all__ = ["_C", "rht128", "rtr3_gemv", "rtr3_dequant", "rtr3_matmul", "rtr3_linear"]

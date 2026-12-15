@@ -1,11 +1,59 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+
+static inline int get_sm_count(int dev) {
+    int sm_count = 0;
+    cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
+    return sm_count > 0 ? sm_count : 80;
+}
+
+template <typename scalar_t>
+__device__ __forceinline__ void unpack_4(uint2 raw, float (&v)[4]);
+
+template <>
+__device__ __forceinline__ void unpack_4<__nv_bfloat16>(uint2 raw, float (&v)[4]) {
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float2 f0 = __bfloat1622float2(p[0]);
+    float2 f1 = __bfloat1622float2(p[1]);
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+}
+
+template <>
+__device__ __forceinline__ void unpack_4<__half>(uint2 raw, float (&v)[4]) {
+    const __half2* p = reinterpret_cast<const __half2*>(&raw);
+    float2 f0 = __half22float2(p[0]);
+    float2 f1 = __half22float2(p[1]);
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+}
+
+template <typename scalar_t>
+__device__ __forceinline__ uint2 pack_4(const float (&v)[4]);
+
+template <>
+__device__ __forceinline__ uint2 pack_4<__nv_bfloat16>(const float (&v)[4]) {
+    uint2 raw;
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&raw);
+    p[0] = __floats2bfloat162_rn(v[0], v[1]);
+    p[1] = __floats2bfloat162_rn(v[2], v[3]);
+    return raw;
+}
+
+template <>
+__device__ __forceinline__ uint2 pack_4<__half>(const float (&v)[4]) {
+    uint2 raw;
+    __half2* p = reinterpret_cast<__half2*>(&raw);
+    p[0] = __floats2half2_rn(v[0], v[1]);
+    p[1] = __floats2half2_rn(v[2], v[3]);
+    return raw;
+}
 
 template <typename scalar_t>
 __device__ __forceinline__ void unpack_8(uint4 raw, float (&xv)[8]);
@@ -58,19 +106,142 @@ __device__ __forceinline__ uint4 pack_8<__half>(const float (&w)[8]) {
 }
 
 template <typename scalar_t>
-__device__ __forceinline__ scalar_t rtr3_from_f32(float x);
+__device__ __forceinline__ scalar_t from_f32(float x);
 
 template <>
-__device__ __forceinline__ __nv_bfloat16 rtr3_from_f32<__nv_bfloat16>(float x) {
+__device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float x) {
     return __float2bfloat16_rn(x);
 }
 
 template <>
-__device__ __forceinline__ __half rtr3_from_f32<__half>(float x) {
+__device__ __forceinline__ __half from_f32<__half>(float x) {
     return __float2half_rn(x);
 }
 
-// 1) v3 满载占用率 SMEM-LUT GEMV 内核（32-bit SHF.R + 软件流水预取 + 可选 CTA 内 Split-K）
+template <typename scalar_t>
+__device__ __forceinline__ float to_f32(scalar_t x);
+
+template <>
+__device__ __forceinline__ float to_f32<__nv_bfloat16>(__nv_bfloat16 x) {
+    return __bfloat162float(x);
+}
+
+template <>
+__device__ __forceinline__ float to_f32<__half>(__half x) {
+    return __half2float(x);
+}
+
+// 1) 零 SMEM 寄存器蝶形 Block-128 RHT (每 Warp 32 线程处理 1 个 128 块)
+template <typename scalar_t>
+__global__ void rht128_warp_kernel(
+    const scalar_t* __restrict__ X,
+    const float* __restrict__ SIGNS,
+    scalar_t* __restrict__ OUT,
+    int64_t total_blocks,
+    int64_t blocks_per_row,
+    int64_t K
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t blk_idx = static_cast<int64_t>(blockIdx.x) * 4 + warp_id;
+    if (blk_idx >= total_blocks) return;
+
+    const int64_t row = blk_idx / blocks_per_row;
+    const int64_t col = (blk_idx % blocks_per_row) * 128 + lane * 4;
+
+    float v[4];
+    unpack_4<scalar_t>(__ldg(reinterpret_cast<const uint2*>(X + row * K + col)), v);
+    const float4 sg = __ldg(reinterpret_cast<const float4*>(SIGNS + col));
+    v[0] *= sg.x; v[1] *= sg.y; v[2] *= sg.z; v[3] *= sg.w;
+
+    float a = v[0] + v[1], b = v[0] - v[1];
+    float c = v[2] + v[3], d = v[2] - v[3];
+    v[0] = a + c; v[2] = a - c;
+    v[1] = b + d; v[3] = b - d;
+
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float p = __shfl_xor_sync(0xFFFFFFFFu, v[k], mask);
+            v[k] = hi ? (p - v[k]) : (v[k] + p);
+        }
+    }
+
+    constexpr float INV_SQRT_128 = 0.08838834764831845f;
+    v[0] *= INV_SQRT_128; v[1] *= INV_SQRT_128;
+    v[2] *= INV_SQRT_128; v[3] *= INV_SQRT_128;
+    *reinterpret_cast<uint2*>(OUT + row * K + col) = pack_4<scalar_t>(v);
+}
+
+// 2) Warp 级 Block-128 LDLQ (4-bit uint4b8 量化与误差回传)
+template <typename scalar_t>
+__global__ void ldlq_block128_kernel(
+    float* __restrict__ W_WORK,
+    const float* __restrict__ HINV,
+    uint8_t* __restrict__ Q_U8,
+    scalar_t* __restrict__ SCALES,
+    float* __restrict__ ERR_BLK,
+    int N, int K, int col_offset
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+
+    float* w_row = W_WORK + static_cast<int64_t>(row) * K + col_offset;
+    uint8_t* q_row = Q_U8 + static_cast<int64_t>(row) * K + col_offset;
+    float* e_row = ERR_BLK + static_cast<int64_t>(row) * 128;
+
+    float w[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = w_row[lane * 4 + k];
+
+    float amax = fmaxf(fmaxf(fabsf(w[0]), fabsf(w[1])), fmaxf(fabsf(w[2]), fabsf(w[3])));
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, d));
+    }
+    const scalar_t s_typed = from_f32<scalar_t>(fmaxf(amax / 7.0f, 1e-6f));
+    const float s_f32 = fmaxf(to_f32<scalar_t>(s_typed), 1e-6f);
+    if (lane == 0) {
+        SCALES[static_cast<int64_t>(row) * (K / 128) + (col_offset / 128)] = s_typed;
+    }
+
+    for (int j = 0; j < 128; ++j) {
+        const int owner = j >> 2;
+        const int sub = j & 3;
+        const float w_pick = (sub == 0) ? w[0] : ((sub == 1) ? w[1] : ((sub == 2) ? w[2] : w[3]));
+        const float w_j = __shfl_sync(0xFFFFFFFFu, w_pick, owner);
+        const float h_jj = __ldg(HINV + j * 128 + j);
+
+        const float qf = fminf(fmaxf(rintf(w_j / s_f32) + 8.0f, 0.0f), 15.0f);
+        const float wq = (qf - 8.0f) * s_f32;
+        const float err = (w_j - wq) / h_jj;
+
+        if (lane == owner) {
+            q_row[j] = static_cast<uint8_t>(qf);
+            e_row[j] = err;
+            if (sub == 0) w[0] = wq;
+            else if (sub == 1) w[1] = wq;
+            else if (sub == 2) w[2] = wq;
+            else w[3] = wq;
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int c = lane * 4 + k;
+            if (c > j) {
+                w[k] -= err * __ldg(HINV + j * 128 + c);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) w_row[lane * 4 + k] = w[k];
+}
+
+// 3) v3 自适应满载 SMEM-LUT 3-bit rtr3 GEMV（含 170-SM Split-K）
 template <typename scalar_t, int BM, int WARPS, int WP, int MIN_CTAS>
 __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
     const scalar_t* __restrict__ X,
@@ -146,16 +317,6 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
                     const uint32_t p_lo = __funnelshift_r(lo, hi, off);
                     const uint32_t bit32 = (hi >> off) & 1u;
 
-                    uint4 x_raw[BM];
-                    #pragma unroll
-                    for (int m = 0; m < BM; ++m) {
-                        if (m < m_cnt) {
-                            x_raw[m] = __ldg(reinterpret_cast<const uint4*>(
-                                X + static_cast<int64_t>(m_base + m) * K + col
-                            ));
-                        }
-                    }
-
                     const float w0 = s_lut[(p_lo >> 21) | (bit32 << 11)];
                     const float w1 = s_lut[(p_lo >> 18) & 4095u];
                     const float w2 = s_lut[(p_lo >> 15) & 4095u];
@@ -167,7 +328,10 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
 
                     if constexpr (BM == 1) {
                         float xv[8];
-                        unpack_8<scalar_t>(x_raw[0], xv);
+                        unpack_8<scalar_t>(
+                            __ldg(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m_base) * K + col)),
+                            xv
+                        );
                         acc0[0] = fmaf(w0, xv[0], acc0[0]);
                         acc1_m0 = fmaf(w1, xv[1], acc1_m0);
                         acc0[0] = fmaf(w2, xv[2], acc0[0]);
@@ -181,7 +345,12 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
                         for (int m = 0; m < BM; ++m) {
                             if (m < m_cnt) {
                                 float xv[8];
-                                unpack_8<scalar_t>(x_raw[m], xv);
+                                unpack_8<scalar_t>(
+                                    __ldg(reinterpret_cast<const uint4*>(
+                                        X + static_cast<int64_t>(m_base + m) * K + col
+                                    )),
+                                    xv
+                                );
                                 acc0[m] = fmaf(w0, xv[0], acc0[m]);
                                 acc0[m] = fmaf(w1, xv[1], acc0[m]);
                                 acc0[m] = fmaf(w2, xv[2], acc0[m]);
@@ -198,7 +367,6 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
                 }
             }
 
-            // 任意 K%32==0 的尾部处理（仅 k_part == 0 执行）
             if (tail_cols > 0 && k_part == 0) {
                 const int active_lanes = tail_cols >> 3;
                 const int tile_words = (tail_cols * 3) >> 5;
@@ -258,7 +426,7 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
                     if constexpr (WP == 1) {
                         if (lane == 0) {
                             OUT[static_cast<int64_t>(m_base + m) * N + row] =
-                                rtr3_from_f32<scalar_t>(sum * __half2float(__ldg(SCALES + row)));
+                                from_f32<scalar_t>(sum * __half2float(__ldg(SCALES + row)));
                         }
                     } else {
                         if (lane == 0) {
@@ -282,7 +450,7 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
                         for (int p = 0; p < WP; ++p) {
                             total += s_red[((buf * ROWS_PER_CTA + local_row) * WP + p) * BM + m];
                         }
-                        OUT[static_cast<int64_t>(m_base + m) * N + row] = rtr3_from_f32<scalar_t>(total * sc);
+                        OUT[static_cast<int64_t>(m_base + m) * N + row] = from_f32<scalar_t>(total * sc);
                     }
                 }
             }
@@ -291,7 +459,7 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
     }
 }
 
-// 2) 持久化 SMEM-LUT 向量化解包内核 (3-bit codes -> BF16/FP16 供 cuBLAS Tensor Core 消费)
+// 4) 向量化 SMEM-LUT 解包内核 (供 Prefill cuBLAS 使用)
 template <typename scalar_t>
 __global__ void __launch_bounds__(256, 4) rtr3_dequant_kernel(
     const uint32_t* __restrict__ CODES,
@@ -377,7 +545,7 @@ __global__ void __launch_bounds__(256, 4) rtr3_dequant_kernel(
     }
 }
 
-// 3) 40 KB SMEM 全驻留 12-bit/3-bit Viterbi 内核 (T <= 32，零中间全局显存读写)
+// 5) 40 KB SMEM 零 DRAM 中转 12-bit/3-bit Viterbi 编码内核
 __global__ void rtr3_viterbi_smem_kernel(
     const float* __restrict__ X,
     const __half* __restrict__ LUT,
@@ -485,6 +653,69 @@ __global__ void rtr3_viterbi_smem_kernel(
     }
 }
 
+void rht128_forward(torch::Tensor x, torch::Tensor signs, torch::Tensor out) {
+    TORCH_CHECK(x.is_cuda() && signs.is_cuda() && out.is_cuda(), "CUDA required");
+    TORCH_CHECK(x.is_contiguous() && signs.is_contiguous() && out.is_contiguous(), "Contiguous required");
+    const int64_t K = x.size(-1);
+    TORCH_CHECK(K % 128 == 0 && signs.numel() == K, "K must be divisible by 128");
+    const int64_t M = x.numel() / K;
+    if (M == 0) return;
+
+    const int64_t blocks_per_row = K / 128;
+    const int64_t total_blocks = M * blocks_per_row;
+    const int64_t grid_x = (total_blocks + 3) / 4;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
+
+    if (x.scalar_type() == torch::kBFloat16) {
+        rht128_warp_kernel<__nv_bfloat16><<<dim3(static_cast<unsigned>(grid_x)), dim3(128), 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+            signs.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+            total_blocks, blocks_per_row, K
+        );
+    } else if (x.scalar_type() == torch::kFloat16) {
+        rht128_warp_kernel<__half><<<dim3(static_cast<unsigned>(grid_x)), dim3(128), 0, stream>>>(
+            reinterpret_cast<const __half*>(x.data_ptr()),
+            signs.data_ptr<float>(),
+            reinterpret_cast<__half*>(out.data_ptr()),
+            total_blocks, blocks_per_row, K
+        );
+    } else {
+        TORCH_CHECK(false, "rht128 only supports bfloat16/float16");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void ldlq_block128_forward(
+    torch::Tensor w_work, torch::Tensor hinv_blk, torch::Tensor q_u8,
+    torch::Tensor scales, torch::Tensor err_blk, int64_t col_offset
+) {
+    TORCH_CHECK(w_work.is_cuda() && hinv_blk.is_cuda() && q_u8.is_cuda() && scales.is_cuda() && err_blk.is_cuda(), "CUDA required");
+    const int N = static_cast<int>(w_work.size(0));
+    const int K = static_cast<int>(w_work.size(1));
+    if (N == 0) return;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(w_work.get_device());
+    dim3 grid((N + 3) / 4);
+    dim3 block(128);
+    if (scales.scalar_type() == torch::kBFloat16) {
+        ldlq_block128_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+            w_work.data_ptr<float>(), hinv_blk.data_ptr<float>(), q_u8.data_ptr<uint8_t>(),
+            reinterpret_cast<__nv_bfloat16*>(scales.data_ptr()), err_blk.data_ptr<float>(),
+            N, K, static_cast<int>(col_offset)
+        );
+    } else if (scales.scalar_type() == torch::kFloat16) {
+        ldlq_block128_kernel<__half><<<grid, block, 0, stream>>>(
+            w_work.data_ptr<float>(), hinv_blk.data_ptr<float>(), q_u8.data_ptr<uint8_t>(),
+            reinterpret_cast<__half*>(scales.data_ptr()), err_blk.data_ptr<float>(),
+            N, K, static_cast<int>(col_offset)
+        );
+    } else {
+        TORCH_CHECK(false, "scales must be bfloat16 or float16");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <typename scalar_t, int BM, int WARPS, int WP, int MIN_CTAS, bool MAX_SMEM>
 static void launch_v3(
     const scalar_t* x_ptr, const uint32_t* c_ptr, const __half* s_ptr,
@@ -509,6 +740,7 @@ static void launch_v3(
         <<<dim3(gx, gy), dim3(WARPS * 32), 0, stream>>>(
             x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR
         );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <typename scalar_t>
@@ -518,17 +750,27 @@ static void dispatch_rtr3_gemv(
     int M, int N, int K, int WPR, int sm_count, cudaStream_t stream
 ) {
     if (M == 1) {
-        if (N <= 2048 && K >= 4096) {
-            launch_v3<scalar_t, 1, 8, 2, 6, true>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
+        if (sm_count > 96) {
+            if (N <= sm_count * 24 && K >= 4096) {
+                launch_v3<scalar_t, 1, 16, 4, 3, false>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
+            } else if (N <= sm_count * 24) {
+                launch_v3<scalar_t, 1, 8, 2, 5, true>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
+            } else {
+                launch_v3<scalar_t, 1, 16, 1, 3, false>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
+            }
+        } else if (N <= 2048 && K >= 4096) {
+            launch_v3<scalar_t, 1, 8, 2, 5, true>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
         } else if (N <= 2048) {
-            launch_v3<scalar_t, 1, 8, 1, 6, true>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
+            launch_v3<scalar_t, 1, 8, 1, 5, true>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
         } else {
             launch_v3<scalar_t, 1, 16, 1, 3, false>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
         }
     } else if (M == 2) {
         launch_v3<scalar_t, 2, 16, 1, 3, false>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
-    } else {
+    } else if (M <= 4) {
         launch_v3<scalar_t, 4, 8, 1, 4, false>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
+    } else {
+        launch_v3<scalar_t, 8, 8, 1, 4, false>(x_ptr, c_ptr, s_ptr, lut_ptr, o_ptr, M, N, K, WPR, sm_count, stream);
     }
 }
 
@@ -545,8 +787,9 @@ void rtr3_gemv_forward(
     TORCH_CHECK(K % 32 == 0 && WPR == (K * 3) / 32, "rtr3 requires K%32==0 and WPR == 3*K/32");
     if (M == 0 || N == 0) return;
 
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
-    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int dev = x.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    const int sm_count = get_sm_count(dev);
     const uint32_t* c_ptr = reinterpret_cast<const uint32_t*>(codes.data_ptr());
     const __half* s_ptr = reinterpret_cast<const __half*>(scales.data_ptr());
     const __half* lut_ptr = reinterpret_cast<const __half*>(lut.data_ptr());
@@ -575,8 +818,9 @@ void rtr3_dequant_forward(
     TORCH_CHECK(w_out.size(0) == N && K % 32 == 0 && WPR == (K * 3) / 32, "rtr3_dequant shape mismatch");
     if (N == 0 || K == 0) return;
 
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(codes.get_device());
-    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int dev = codes.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    const int sm_count = get_sm_count(dev);
     dim3 block(256);
     dim3 grid(std::min((N + 7) / 8, sm_count * 4));
     const uint32_t* c_ptr = reinterpret_cast<const uint32_t*>(codes.data_ptr());
@@ -592,6 +836,7 @@ void rtr3_dequant_forward(
     } else {
         TORCH_CHECK(false, "Only bfloat16/float16 supported");
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void rtr3_viterbi_forward(
@@ -615,4 +860,13 @@ void rtr3_viterbi_forward(
         out.data_ptr<int32_t>(),
         T, out_len
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("rht128_forward", &rht128_forward, "Warp-butterfly Block-128 RHT");
+    m.def("ldlq_block128_forward", &ldlq_block128_forward, "Warp-level Block-128 LDLQ");
+    m.def("rtr3_gemv_forward", &rtr3_gemv_forward, "3-bit rtr3 Adaptive SMEM-LUT GEMV");
+    m.def("rtr3_dequant_forward", &rtr3_dequant_forward, "3-bit rtr3 SMEM-LUT Dequant");
+    m.def("rtr3_viterbi_forward", &rtr3_viterbi_forward, "40KB SMEM 12-bit/3-bit Viterbi");
 }
