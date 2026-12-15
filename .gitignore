@@ -1,0 +1,19 @@
+# 模型权重与大体积 checkpoint
+qwen25-*/
+*.safetensors
+*.bin
+*.gguf
+
+# 编译产物与 Python 缓存
+build/
+dist/
+*.egg-info/
+*.so
+*.o
+__pycache__/
+*.py[cod]
+
+# 日志与临时排障/消融脚本
+*.log
+diag*.py
+bench_rtr3_*.py
