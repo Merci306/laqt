@@ -236,7 +236,103 @@ def _get_lamq_linear_methods():
                 out = out + bias
             return out.reshape(*orig_shape[:-1], layer.N)
 
-    _LAMQ_METHODS_CACHE = (LAMQLinearMethod, LAMQRTR3LinearMethod)
+
+    class LAMQNVFP4LinearMethod(LinearMethodBase):
+        def __init__(self, quant_config: LookAtMyQuantConfig):
+            from vllm import _custom_ops as ops
+
+            self.cfg = quant_config
+            self._ops = ops
+
+        def create_weights(
+            self,
+            layer: torch.nn.Module,
+            input_size_per_partition: int,
+            output_partition_sizes: list[int],
+            input_size: int,
+            output_size: int,
+            params_dtype: torch.dtype,
+            **extra_weight_attrs,
+        ):
+            N = sum(output_partition_sizes)
+            K = input_size_per_partition
+            if K % 128 != 0 or N % 16 != 0:
+                raise ValueError(f"LAMQ NVFP4 requires K%128==0 and N%16==0, got N={N}, K={K}")
+            layer.N = N
+            layer.K = K
+            layer.params_dtype = params_dtype
+
+            qweight = torch.nn.Parameter(torch.empty((N, K // 2), dtype=torch.uint8), requires_grad=False)
+            scales = torch.nn.Parameter(torch.empty((N, K // 16), dtype=torch.uint8), requires_grad=False)
+            rht_signs = torch.nn.Parameter(torch.ones((K,), dtype=torch.float32), requires_grad=False)
+            input_global_scale = torch.nn.Parameter(torch.ones((1,), dtype=torch.float32), requires_grad=False)
+            weight_global_scale = torch.nn.Parameter(torch.ones((1,), dtype=torch.float32), requires_grad=False)
+
+            row_loader = _make_lamq_loader(output_partition_sizes, is_shared_input=False)
+            shared_loader = _make_lamq_loader(output_partition_sizes, is_shared_input=True)
+            set_weight_attrs(qweight, {"weight_loader": row_loader})
+            set_weight_attrs(scales, {"weight_loader": row_loader})
+            set_weight_attrs(rht_signs, {"weight_loader": shared_loader})
+            set_weight_attrs(input_global_scale, {"weight_loader": shared_loader})
+            set_weight_attrs(weight_global_scale, {"weight_loader": shared_loader})
+
+            layer.register_parameter("qweight", qweight)
+            layer.register_parameter("scales", scales)
+            layer.register_parameter("rht_signs", rht_signs)
+            layer.register_parameter("input_global_scale", input_global_scale)
+            layer.register_parameter("weight_global_scale", weight_global_scale)
+
+        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            N, K = layer.N, layer.K
+            N_pad = ((N + 127) // 128) * 128
+            s_lin = layer.scales.data.contiguous()
+            if N_pad > N:
+                s_pad = torch.zeros((N_pad, K // 16), dtype=torch.uint8, device=s_lin.device)
+                s_pad[:N].copy_(s_lin)
+            else:
+                s_pad = s_lin
+            s_swz = (
+                s_pad.reshape(N_pad // 128, 4, 32, K // 64, 4)
+                .permute(0, 3, 2, 1, 4)
+                .contiguous()
+                .reshape(N_pad, K // 16)
+                .view(torch.float8_e4m3fn)
+            )
+
+            a_gs = layer.input_global_scale.data.to(torch.float32).contiguous()
+            b_gs = layer.weight_global_scale.data.to(torch.float32).contiguous()
+            alpha = (1.0 / (a_gs * b_gs)).contiguous()
+
+            layer.qweight = torch.nn.Parameter(layer.qweight.data.contiguous(), requires_grad=False)
+            layer.scales = torch.nn.Parameter(s_swz, requires_grad=False)
+            layer.rht_signs = torch.nn.Parameter(layer.rht_signs.data.to(torch.float32).contiguous(), requires_grad=False)
+            layer.input_global_scale = torch.nn.Parameter(a_gs, requires_grad=False)
+            layer.weight_global_scale = torch.nn.Parameter(b_gs, requires_grad=False)
+            layer.alpha = torch.nn.Parameter(alpha, requires_grad=False)
+
+        def apply(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: Optional[torch.Tensor] = None,
+        ) -> torch.Tensor:
+            orig_shape = x.shape
+            x_2d = x.reshape(-1, layer.K).contiguous()
+            M = x_2d.shape[0]
+            if M == 0:
+                return torch.empty((*orig_shape[:-1], layer.N), device=x.device, dtype=x.dtype)
+            M_pad = ((M + 127) // 128) * 128
+            a_fp4 = torch.empty((M, layer.K // 2), device=x_2d.device, dtype=torch.uint8)
+            a_sf = torch.empty((M_pad, layer.K // 16), device=x_2d.device, dtype=torch.float8_e4m3fn)
+            torch.ops.lamq.rht128_nvfp4_quant(x_2d, layer.rht_signs, layer.input_global_scale, a_fp4, a_sf)
+            out = self._ops.cutlass_scaled_fp4_mm(
+                a_fp4, layer.qweight, a_sf, layer.scales, layer.alpha, x_2d.dtype
+            )
+            if bias is not None:
+                out = out + bias
+            return out.reshape(*orig_shape[:-1], layer.N)
+
+    _LAMQ_METHODS_CACHE = (LAMQLinearMethod, LAMQRTR3LinearMethod, LAMQNVFP4LinearMethod)
     return _LAMQ_METHODS_CACHE
 
 
@@ -296,9 +392,11 @@ class LookAtMyQuantConfig(QuantizationConfig):
                 for ign in self.ignored_layers
             ):
                 return UnquantizedLinearMethod()
-            marlin4_cls, rtr3_cls = _get_lamq_linear_methods()
+            marlin4_cls, rtr3_cls, nvfp4_cls = _get_lamq_linear_methods()
             if self.fmt == "rtr3":
                 return rtr3_cls(self)
+            if self.fmt == "nvfp4":
+                return nvfp4_cls(self)
             if self.fmt in ("marlin4", "int4", "w4a16"):
                 return marlin4_cls(self)
             raise ValueError(f"Unsupported LookAtMyQuant format: {self.fmt!r}")
@@ -310,6 +408,8 @@ def __getattr__(name: str):
         return _get_lamq_linear_methods()[0]
     if name == "LAMQRTR3LinearMethod":
         return _get_lamq_linear_methods()[1]
+    if name == "LAMQNVFP4LinearMethod":
+        return _get_lamq_linear_methods()[2]
     raise AttributeError(name)
 
 

@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_fp4.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -863,10 +865,145 @@ void rtr3_viterbi_forward(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+// 6) 单核融合 Block-128 RHT + NVFP4 (E2M1 + 16-elem E4M3 128x4 Swizzle) 量化
+template <typename scalar_t>
+__global__ void rht128_nvfp4_quant_kernel(
+    const scalar_t* __restrict__ X,
+    const float* __restrict__ SIGNS,
+    const float* __restrict__ GLOBAL_SCALE,
+    uint8_t* __restrict__ OUT_FP4,
+    uint8_t* __restrict__ OUT_SF,
+    int64_t M,
+    int64_t K,
+    int64_t blocks_per_row,
+    int64_t total_blocks
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t blk_idx = static_cast<int64_t>(blockIdx.x) * 4 + warp_id;
+    if (blk_idx >= total_blocks) return;
+
+    const int64_t row = blk_idx / blocks_per_row;
+    const int64_t blk_in_row = blk_idx % blocks_per_row;
+    const int64_t col = (blk_in_row << 7) + (lane << 2);
+
+    float v[4];
+    unpack_4<scalar_t>(__ldg(reinterpret_cast<const uint2*>(X + row * K + col)), v);
+    const float4 sg = __ldg(reinterpret_cast<const float4*>(SIGNS + col));
+    v[0] *= sg.x; v[1] *= sg.y; v[2] *= sg.z; v[3] *= sg.w;
+
+    float a = v[0] + v[1], b = v[0] - v[1];
+    float c = v[2] + v[3], d = v[2] - v[3];
+    v[0] = a + c; v[2] = a - c;
+    v[1] = b + d; v[3] = b - d;
+
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float pr = __shfl_xor_sync(0xFFFFFFFFu, v[k], mask);
+            v[k] = hi ? (pr - v[k]) : (v[k] + pr);
+        }
+    }
+
+    constexpr float INV_SQRT_128 = 0.08838834764831845f;
+    v[0] *= INV_SQRT_128; v[1] *= INV_SQRT_128;
+    v[2] *= INV_SQRT_128; v[3] *= INV_SQRT_128;
+
+    // 连续 4 个 lane (16 元素) 构成 1 个 NVFP4 缩放块，2 轮 shuffle 求出块 amax
+    float bmax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 1));
+    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 2));
+
+    const float gs = __ldg(GLOBAL_SCALE);
+    const float sf_f32 = gs * (bmax * (1.0f / 6.0f));
+    const __nv_fp8_storage_t sf_raw = __nv_cvt_float_to_fp8(sf_f32, __NV_SATFINITE, __NV_E4M3);
+    const float sf_deq = __half2float(__half(__nv_cvt_fp8_to_halfraw(sf_raw, __NV_E4M3)));
+    const float q_scale = (sf_deq > 0.0f) ? (gs / sf_deq) : 0.0f;
+
+    const __nv_fp4x2_storage_t p01 = __nv_cvt_float2_to_fp4x2(
+        make_float2(v[0] * q_scale, v[1] * q_scale), __NV_E2M1, cudaRoundNearest);
+    const __nv_fp4x2_storage_t p23 = __nv_cvt_float2_to_fp4x2(
+        make_float2(v[2] * q_scale, v[3] * q_scale), __NV_E2M1, cudaRoundNearest);
+    const uint16_t packed2 = static_cast<uint16_t>(p01) | (static_cast<uint16_t>(p23) << 8);
+    *reinterpret_cast<uint16_t*>(OUT_FP4 + row * (K >> 1) + (blk_in_row << 6) + (lane << 1)) = packed2;
+
+    const int64_t num_k_tiles = K >> 6;
+    const int64_t r_tile = row >> 7;
+    if ((lane & 3) == 0) {
+        const int64_t kb = (blk_in_row << 3) + (lane >> 2);
+        const int64_t k_tile = kb >> 2;
+        const int64_t k_inner = kb & 3;
+        const int64_t r_inner = row & 31;
+        const int64_t r_sub = (row >> 5) & 3;
+        const int64_t sf_idx = ((r_tile * num_k_tiles + k_tile) << 9) + (r_inner << 4) + (r_sub << 2) + k_inner;
+        OUT_SF[sf_idx] = static_cast<uint8_t>(sf_raw);
+    }
+
+    // 尾行自动清零 [M, M_pad) 的 Swizzle 填充槽，零额外 memset 开销
+    if (row == M - 1) {
+        const int64_t r_end = (r_tile + 1) << 7;
+        const int64_t kb_p = (blk_in_row << 3) + (lane & 7);
+        const int64_t k_tile_p = kb_p >> 2;
+        const int64_t k_inner_p = kb_p & 3;
+        const int64_t base_tile = (r_tile * num_k_tiles + k_tile_p) << 9;
+        for (int64_t r_pad = M + (lane >> 3); r_pad < r_end; r_pad += 4) {
+            const int64_t sf_idx_p = base_tile + ((r_pad & 31) << 4) + (((r_pad >> 5) & 3) << 2) + k_inner_p;
+            OUT_SF[sf_idx_p] = 0;
+        }
+    }
+}
+
+void rht128_nvfp4_quant_forward(
+    torch::Tensor x, torch::Tensor signs, torch::Tensor global_scale,
+    torch::Tensor out_fp4, torch::Tensor out_sf
+) {
+    TORCH_CHECK(x.is_cuda() && signs.is_cuda() && global_scale.is_cuda() && out_fp4.is_cuda() && out_sf.is_cuda(), "CUDA required");
+    TORCH_CHECK(x.is_contiguous() && signs.is_contiguous() && out_fp4.is_contiguous() && out_sf.is_contiguous(), "Contiguous required");
+    const int64_t K = x.size(-1);
+    TORCH_CHECK(K % 128 == 0 && signs.numel() == K, "K must be divisible by 128");
+    const int64_t M = x.numel() / K;
+    if (M == 0) return;
+    const int64_t M_pad = ((M + 127) / 128) * 128;
+    TORCH_CHECK(out_fp4.numel() == M * (K / 2) && out_fp4.element_size() == 1, "out_fp4 shape/dtype mismatch");
+    TORCH_CHECK(out_sf.numel() == M_pad * (K / 16) && out_sf.element_size() == 1, "out_sf shape/dtype mismatch");
+
+    const int64_t blocks_per_row = K / 128;
+    const int64_t total_blocks = M * blocks_per_row;
+    const int64_t grid_x = (total_blocks + 3) / 4;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
+
+    if (x.scalar_type() == torch::kBFloat16) {
+        rht128_nvfp4_quant_kernel<__nv_bfloat16><<<dim3(static_cast<unsigned>(grid_x)), dim3(128), 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+            signs.data_ptr<float>(),
+            global_scale.data_ptr<float>(),
+            reinterpret_cast<uint8_t*>(out_fp4.data_ptr()),
+            reinterpret_cast<uint8_t*>(out_sf.data_ptr()),
+            M, K, blocks_per_row, total_blocks
+        );
+    } else if (x.scalar_type() == torch::kFloat16) {
+        rht128_nvfp4_quant_kernel<__half><<<dim3(static_cast<unsigned>(grid_x)), dim3(128), 0, stream>>>(
+            reinterpret_cast<const __half*>(x.data_ptr()),
+            signs.data_ptr<float>(),
+            global_scale.data_ptr<float>(),
+            reinterpret_cast<uint8_t*>(out_fp4.data_ptr()),
+            reinterpret_cast<uint8_t*>(out_sf.data_ptr()),
+            M, K, blocks_per_row, total_blocks
+        );
+    } else {
+        TORCH_CHECK(false, "rht128_nvfp4_quant only supports bfloat16/float16");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rht128_forward", &rht128_forward, "Warp-butterfly Block-128 RHT");
     m.def("ldlq_block128_forward", &ldlq_block128_forward, "Warp-level Block-128 LDLQ");
     m.def("rtr3_gemv_forward", &rtr3_gemv_forward, "3-bit rtr3 Adaptive SMEM-LUT GEMV");
     m.def("rtr3_dequant_forward", &rtr3_dequant_forward, "3-bit rtr3 SMEM-LUT Dequant");
     m.def("rtr3_viterbi_forward", &rtr3_viterbi_forward, "40KB SMEM 12-bit/3-bit Viterbi");
+    m.def("rht128_nvfp4_quant_forward", &rht128_nvfp4_quant_forward, "Fused Block-128 RHT + NVFP4 128x4 Swizzle Quant");
 }

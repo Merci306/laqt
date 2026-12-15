@@ -115,6 +115,42 @@ def quantize_rot_ldlq(
     return q_pack2, scales, w_rot_q
 
 
+
+_E2M1_LUT = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
+
+
+@torch.no_grad()
+def quantize_rot_nvfp4(
+    W_rot: torch.Tensor,
+    b_gs: torch.Tensor,
+    store_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from vllm import _custom_ops as vops
+
+    N, K = W_rot.shape
+    w_in = W_rot.to(store_dtype).contiguous()
+    w_fp4, w_sf_swz = vops.scaled_fp4_quant(w_in, b_gs)
+    N_pad = w_sf_swz.shape[0]
+    w_sf_lin = (
+        w_sf_swz.view(torch.uint8)
+        .reshape(N_pad // 128, K // 64, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(N_pad, K // 16)[:N]
+        .contiguous()
+    )
+    lut = _E2M1_LUT.to(W_rot.device)
+    lo = lut[(w_fp4 & 0x0F).to(torch.int64)]
+    hi = lut[((w_fp4 >> 4) & 0x0F).to(torch.int64)]
+    w_vals = torch.stack((lo, hi), dim=-1).reshape(N, K)
+    sf_f32 = w_sf_lin.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1)
+    w_rot_q = (w_vals * (sf_f32 / b_gs)).to(store_dtype).contiguous()
+    del w_in, w_sf_swz, lo, hi, w_vals, sf_f32
+    return w_fp4, w_sf_lin, w_rot_q
+
+
 def run_layer(layer, h, a_rest, k_rest):
     out = layer(h, *a_rest, **k_rest)
     return out[0] if isinstance(out, tuple) else out
@@ -128,7 +164,7 @@ def main():
     ap.add_argument("--calib-len", type=int, default=512)
     ap.add_argument("--chunk", type=int, default=4)
     ap.add_argument("--cross-alpha", type=float, default=0.5)
-    ap.add_argument("--fmt", choices=["marlin4", "rtr3"], default="rtr3")
+    ap.add_argument("--fmt", choices=["marlin4", "rtr3", "nvfp4"], default="rtr3")
     args = ap.parse_args()
 
     t_all = time.perf_counter()
@@ -221,6 +257,7 @@ def main():
             H_qq = torch.zeros((K, K), dtype=torch.float32, device=dev)
             H_rq = torch.zeros((K, K), dtype=torch.float32, device=dev)
             n_tok = 0
+            act_amax = 0.0
 
             with torch.no_grad():
                 for c in range(len(chunks)):
@@ -250,6 +287,7 @@ def main():
                     torch.ops.lamq.rht128(grab["q"], signs, xq_rot)
                     torch.ops.lamq.rht128(grab["r"], signs, xr_rot)
                     xq_f, xr_f = xq_rot.float(), xr_rot.float()
+                    act_amax = max(act_amax, float(xq_f.abs().max().item()))
                     H_qq.addmm_(xq_f.t(), xq_f)
                     H_rq.addmm_(xr_f.t(), xq_f)
                     n_tok += xq_f.shape[0]
@@ -275,9 +313,14 @@ def main():
             del sol
             torch.cuda.empty_cache()
 
-            hinv_pack = build_hinv_psd(H_sym)
+            hinv_pack = None if args.fmt == "nvfp4" else build_hinv_psd(H_sym)
             del H_sym
             torch.cuda.empty_cache()
+
+            if args.fmt == "nvfp4":
+                w_amax = max(float(wt.abs().max().clamp(min=1e-6).item()) for wt in W_targets.values())
+                a_gs_t = torch.tensor([0.5 * (448.0 * 6.0) / max(act_amax, 1e-6)], device=dev, dtype=torch.float32)
+                b_gs_t = torch.tensor([(448.0 * 6.0) / w_amax], device=dev, dtype=torch.float32)
 
             with torch.no_grad():
                 for sn, mod in valid:
@@ -288,6 +331,13 @@ def main():
                         out_tensors[f"{full_name}.qweight"] = q_pack2.cpu().contiguous()
                         out_tensors[f"{full_name}.scales"] = scales.cpu().contiguous()
                         out_tensors[f"{full_name}.rht_signs"] = signs.cpu().contiguous()
+                    elif args.fmt == "nvfp4":
+                        w_fp4, w_sf_lin, w_rot_q = quantize_rot_nvfp4(W_target, b_gs_t, dtype)
+                        out_tensors[f"{full_name}.qweight"] = w_fp4.cpu().contiguous()
+                        out_tensors[f"{full_name}.scales"] = w_sf_lin.cpu().contiguous()
+                        out_tensors[f"{full_name}.rht_signs"] = signs.cpu().contiguous()
+                        out_tensors[f"{full_name}.input_global_scale"] = a_gs_t.cpu().contiguous()
+                        out_tensors[f"{full_name}.weight_global_scale"] = b_gs_t.cpu().contiguous()
                     else:
                         codes_i32, scales_f16, w_rot_q = quantize_rot_rtr3(W_target, hinv_pack, lut_f16, width=16, look=8)
                         out_tensors[f"{full_name}.qweight"] = codes_i32.cpu().contiguous()

@@ -98,3 +98,25 @@ def rtr3_linear(
 @rtr3_linear.register_fake
 def _(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut: torch.Tensor, out: torch.Tensor) -> None:
     return None
+
+
+@torch.library.custom_op("lamq::rht128_nvfp4_quant", mutates_args=("out_fp4", "out_sf"))
+def rht128_nvfp4_quant(
+    x: torch.Tensor,
+    signs: torch.Tensor,
+    global_scale: torch.Tensor,
+    out_fp4: torch.Tensor,
+    out_sf: torch.Tensor,
+) -> None:
+    _C.rht128_nvfp4_quant_forward(x, signs, global_scale, out_fp4, out_sf)
+
+
+@rht128_nvfp4_quant.register_fake
+def _(
+    x: torch.Tensor,
+    signs: torch.Tensor,
+    global_scale: torch.Tensor,
+    out_fp4: torch.Tensor,
+    out_sf: torch.Tensor,
+) -> None:
+    return None
