@@ -13,4 +13,11 @@
 | `5090/ppl_*.json` | `eval_ppl_kl.py`:WikiText-2 test 全集 298,862 tokens |
 | `5090/pack_nvfp4_ldlq_7b.txt` | `pack_hf_to_lamq.py --fmt nvfp4 --nvfp4-algo ldlq` 日志 |
 
+| `*/decode_profile_*.txt` | nsys 追进 CUDA Graph 的 decode 每步 kernel 时间分类(Thor 在 nsys 下绝对值偏大约 1.3×,看占比) |
+| `*/lm_head_bench_*.txt` | `benchmarks/bench_lm_head.py`:cuBLAS bf16 vs Triton W8A16 |
+| `*/e2e_*_lmh{bf16,int8}_*.json` | 同一时段 A/B:`LAMQ_LMHEAD=bf16` vs 默认 int8 |
+| `5090/ppl_*int8head.json` | int8 lm_head 的精度(WikiText-2 全集) |
+| `5090/lmhead_gaps_5090.txt` | 端到端里 lm_head kernel 耗时与 GPU 空泡(说明 5090 开始受主机侧限制) |
+| `5090/e2e_attn_*.json` | attention 后端对比:FLASH_ATTN / TRITON_ATTN / FLASHINFER |
+
 Thor 上 nvfp4 端到端用的是 RTN 打包的模型(`e2e_nvfp4cutlass_thor_r3`)和 LDLQ 打包的模型(`e2e_nvfp4ldlq_thor_r4`),两者格式相同、速度相同。

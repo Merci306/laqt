@@ -1,0 +1,8 @@
+== LAMQ_LMHEAD=int8
+lm_head kernels: 65, mean 326.4 us
+gap before lm_head: median 1.0 us | gap after: median 2.8 us
+span 246.2 ms, kernel busy 224.7 ms (91.3%)
+== LAMQ_LMHEAD=bf16
+lm_head kernels: 65, mean 693.3 us
+gap before lm_head: median 0.9 us | gap after: median 2.0 us
+span 261.4 ms, kernel busy 245.4 ms (93.9%)

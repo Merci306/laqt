@@ -23,6 +23,7 @@ def main():
     ap.add_argument("--max-model-len", type=int, default=4096)
     ap.add_argument("--gpu-mem", type=float, default=0.85)
     ap.add_argument("--attn-fa4", action="store_true", help="Thor 上必须显式选 FA4(默认 FA2 启动即崩)")
+    ap.add_argument("--attn-backend", default=None, help="例如 TRITON_ATTN / FLASHINFER / FLASH_ATTN")
     ap.add_argument("--quantization", default=None, help="默认按 config.json 自动识别")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
@@ -33,6 +34,8 @@ def main():
         kw["quantization"] = args.quantization
     if args.attn_fa4:
         kw["attention_config"] = {"backend": "FLASH_ATTN", "flash_attn_version": 4}
+    elif args.attn_backend:
+        kw["attention_config"] = {"backend": args.attn_backend}
     llm = LLM(**kw)
 
     print("\n=== [1] Sanity (greedy) ===")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import inspect
+import os
 import typing
 from typing import Any, Optional
 import torch
@@ -386,9 +387,11 @@ class LookAtMyQuantConfig(QuantizationConfig):
                 UnquantizedEmbeddingMethod,
                 VocabParallelEmbedding,
             )
+            if isinstance(layer, ParallelLMHead) and _lm_head_int8_enabled():
+                return _get_lm_head_method_cls()()
             if isinstance(layer, (VocabParallelEmbedding, ParallelLMHead)):
                 return UnquantizedEmbeddingMethod()
-        except Exception:
+        except ImportError:
             pass
 
         if isinstance(layer, LinearBase):
@@ -406,6 +409,61 @@ class LookAtMyQuantConfig(QuantizationConfig):
                 return marlin4_cls(self)
             raise ValueError(f"Unsupported LookAtMyQuant format: {self.fmt!r}")
         return None
+
+
+def _lm_head_int8_enabled() -> bool:
+    """LAMQ_LMHEAD=int8(默认)/ bf16。int8 时 lm_head 加载后现场量化成 int8 逐行,走 Triton W8A16。"""
+    return os.environ.get("LAMQ_LMHEAD", "int8").lower() == "int8"
+
+
+_LMHEAD_CLS = None
+
+
+def _get_lm_head_method_cls():
+    global _LMHEAD_CLS
+    if _LMHEAD_CLS is not None:
+        return _LMHEAD_CLS
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+    from vllm_lamq.dsl.w8a16 import quantize_int8_per_row  # 同时注册 lamq::w8a16_linear
+
+    class LAMQInt8LMHeadMethod(UnquantizedEmbeddingMethod):
+        """lm_head(bf16 checkpoint)→ 加载后量化成 int8 逐行 + Triton W8A16 skinny GEMM。
+
+        nsys 实测 decode 每步里 bf16 lm_head 在 5090 占 18%、Thor 占约 27%;
+        换成 int8 后单层 5090 快 2.0×、Thor 快 3.3×(Thor 上 cuBLAS 的 bf16 GEMV 只跑到 59% 带宽)。
+        与 embedding 共享权重(tie_word_embeddings)时不量化,退回原实现。
+        """
+
+        def __init__(self):
+            super().__init__()
+            self.tied = False
+
+        def tie_weights(self, layer, embed_tokens):
+            self.tied = True
+            return super().tie_weights(layer, embed_tokens)
+
+        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            if self.tied:
+                return super().process_weights_after_loading(layer)
+            w = layer.weight.data
+            q, s = quantize_int8_per_row(w)
+            layer.lamq_w_q = torch.nn.Parameter(q, requires_grad=False)
+            layer.lamq_w_scale = torch.nn.Parameter(s, requires_grad=False)
+            # 释放 bf16 原权重(7B 是 1.09 GB);保留一个 0 行的占位,形状元数据不变
+            layer.weight = torch.nn.Parameter(w.new_empty((0, w.shape[1])), requires_grad=False)
+            del w
+            torch.cuda.empty_cache()
+
+        def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+            if self.tied:
+                return super().apply(layer, x, bias)
+            out = torch.ops.lamq.w8a16_linear(x, layer.lamq_w_q, layer.lamq_w_scale)
+            if bias is not None:
+                out = out + bias
+            return out
+
+    _LMHEAD_CLS = LAMQInt8LMHeadMethod
+    return _LMHEAD_CLS
 
 
 def __getattr__(name: str):

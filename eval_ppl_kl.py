@@ -108,6 +108,8 @@ def main():
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--max-windows", type=int, default=0, help="0 = 全部测试集")
     ap.add_argument("--nvfp4-mode", default="w4a4", choices=["w4a4", "w4a16"])
+    ap.add_argument("--lm-head", default="bf16", choices=["bf16", "int8"],
+                    help="int8 = 与插件默认一致:lm_head 加载后量化成 int8 逐行,走 Triton W8A16")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
     dev = torch.device("cuda:0")
@@ -146,6 +148,23 @@ def main():
     del sd
     gc.collect()
     model_q = model_q.to(dev).eval()
+    if args.lm_head == "int8":
+        from vllm_lamq.dsl.w8a16 import quantize_int8_per_row, w8a16_linear
+
+        class Int8Head(nn.Module):
+            def __init__(self, w):
+                super().__init__()
+                q, s = quantize_int8_per_row(w)
+                self.register_buffer("q", q)
+                self.register_buffer("s", s)
+
+            def forward(self, h):
+                shp = h.shape
+                return w8a16_linear(h.reshape(-1, shp[-1]).contiguous(), self.q, self.s).reshape(*shp[:-1], -1)
+
+        model_q.lm_head = Int8Head(model_q.lm_head.weight.data)
+        tag += "+int8head"
+        torch.cuda.empty_cache()
     print(f"{len(prefixes)} quantized linears | VRAM {torch.cuda.memory_allocated(dev) / 1e9:.2f} GB")
 
     text = "\n\n".join(load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")["text"])

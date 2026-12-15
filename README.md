@@ -17,6 +17,9 @@ LookAtMyQuant 的 vLLM 插件:随机 Hadamard 旋转(RHT-128)+ 逐层真序列�
 * **NVFP4 打包加 LDLQ(Hessian 误差回传)**:KL 0.0477 → **0.0303**(W4A16)、0.102 → 0.0859(W4A4)。
 * **rtr3 小 batch 走张量核(`rtr3_mma`)+ Thor 上的成对查表**:Thor 的 7B 线性层 M=1/8/16 从 32.8/98.1/165 ms
   降到 23.8/34.7/49.2 ms;5090 的 M=16 端到端 882 → 1122 tok/s。
+* **lm_head 换成 Triton(MLIR)写的 W8A16 kernel(`vllm_lamq/dsl/w8a16.py`)**:nsys 显示 bf16 lm_head 占 decode
+  每步 18%(5090)/ 27%(Thor)。加载时现场量化成 int8 逐行,单层 5090 快 2.0×、Thor 快 3.3×;
+  端到端 Thor nvfp4 **48.9 → 55.5 tok/s**、5090 nvfp4 254.5 → 269.5;KL 只多 0.0012,PPL 不变。见 §5.6。
 * 新增 `tests/test_kernels.py`(全部算子对 fp32 参考对拍)、`benchmarks/bench_linear.py`(不受 L2 污染的单层基准)、
   `benchmarks/bench_vllm_e2e.py`、`eval_ppl_kl.py`(rtr3 / nvfp4 通用)。
 
@@ -63,6 +66,7 @@ vllm serve qwen25-7b-nvfp4 --quantization lookatmyquant --dtype bfloat16 \
 | `LAMQ_RTR3_MMA=0` | 关闭 `rtr3_mma` | 开 |
 | `LAMQ_RTR3_PAIR_LUT=0` | 关闭成对查表(仅 smem ≥ 128 KB/block 的卡会启用) | 开 |
 | `LAMQ_RTR3_GEMV_MAX_M` | rtr3 GEMV 与 反量化+cuBLAS 的拐点 | 5090: 16,其余: 8 |
+| `LAMQ_LMHEAD` | `int8`:lm_head 加载后量化成 int8 逐行,走 Triton W8A16;`bf16`:保持原样 | `int8` |
 
 ## 3. 测试
 
@@ -73,7 +77,7 @@ python benchmarks/bench_vllm_e2e.py --model qwen25-7b-nvfp4 [--attn-fa4]
 python eval_ppl_kl.py --qdir qwen25-7b-nvfp4 --nvfp4-mode w4a16   # 或 w4a4;rtr3 不需要 mode
 ```
 
-`test_kernels.py` 覆盖:`nvfp4_gemv`/`nvfp4_mma` 对 fp32 反量化参考(M=1..16、N 非 128 倍数、bf16/fp16)、
+`test_kernels.py` 覆盖:Triton 写的 lm_head W8A16(`dsl/w8a16.py`)、`nvfp4_gemv`/`nvfp4_mma` 对 fp32 反量化参考(M=1..16、N 非 128 倍数、bf16/fp16)、
 `nvfp4_linear` 两条分支、融合量化核与 vLLM `scaled_fp4_quant` 对拍(scale ≤1 ULP、填充行清零)、
 `rtr3_gemv`/`rtr3_gemv_pair`/`rtr3_mma` 与 `rtr3_dequant + mm` 对拍、`rtr3_linear` 各分发分支(M=1..64)、
 NVFP4 LDLQ(H=I 时必须与 RTN 逐元素相同;相关 H 下代理损失 0.81× RTN)。
@@ -199,6 +203,56 @@ FP4 比 FP8 快 1.5~1.8 倍,说明走的是原生 FP4 数据通路,不是 FP8 �
 所以 decode 选了 W4A16(激活不量化,精度更高),prefill 才用原生 FP4。rtr3 是 Trellis 码本值,不是 e2m1,用不了 FP4 张量核;
 它在 Thor 上的瓶颈是 smem 查表,也不是 MMA。
 
+### 5.6 编译器 / DSL 层面的优化
+
+**先量再改。** nsys(`--cuda-graph-trace=node`,追进 CUDA Graph 内部)看 Qwen2.5-7B nvfp4 一个 decode step:
+
+| 组成 | 5090(µs/步,占比) | Thor(占比;nsys 下绝对值偏大约 1.3×) |
+|---|---|---|
+| `nvfp4_mma` 线性层 | 2412(63%) | 68% |
+| **lm_head(cuBLAS bf16,1.09 GB)** | **704(18%)** | **27%** |
+| attention + KV 写入 | 354(9.2%) | 1.7% |
+| RMSNorm / rht128 / rope / bias / SiLU / 采样等约 340 个小 kernel | 约 287(7.5%) | 约 1.7% |
+
+(原始输出:`results/2026-12-15/*/decode_profile_*.txt`,工具:`benchmarks/profile_decode.py`、`nsys_kernel_summary.py`。)
+所以纯"融合小 kernel"一类的编译器优化,上限在 5090 约 4%、Thor 约 2%;真正的大头是唯一还走 bf16 库调用的 lm_head。
+
+**lm_head → Triton(MLIR)W8A16**(`vllm_lamq/dsl/w8a16.py`,插件默认开,`LAMQ_LMHEAD=bf16` 关闭):
+* 加载时把 bf16 checkpoint 里的 lm_head 现场量化成 int8 逐行(不用重新打包),释放原 bf16 权重(省 0.55 GB);
+* kernel 用 `tl.dot` 走张量核,int8 → bf16 转换精确,fp32 累加,按 (M 档, N, K) 自动调优;
+* 包成 `torch.library` 自定义算子 `lamq::w8a16_linear`,和 CUDA C++ 后端共用同一套接口与测试。
+
+单层(`benchmarks/bench_lm_head.py`,N=152064,K=3584):
+
+| M | 5090 cuBLAS bf16 → Triton int8 | Thor cuBLAS bf16 → Triton int8 |
+|---:|---|---|
+| 1 | 698 → 330 µs(**2.11×**,1651 GB/s) | 7562 → 2271 µs(**3.33×**,240 GB/s) |
+| 16 | 658 → 333 µs(1.97×) | 7441 → 2269 µs(3.28×) |
+| 256 | 1328 → 1463 µs(0.91×,两者都到了算力上限) | 5918 → 6362 µs(0.93×) |
+
+端到端(同一时段 A/B,`LAMQ_LMHEAD=bf16` vs `int8`,tok/s 聚合):
+
+| | M=1 | M=4 | M=8 | M=16 | M=32 |
+|---|---|---|---|---|---|
+| Thor nvfp4 | 48.9 → **55.5(+13.5%)** | 195.2 → 221.4 | 387.0 → 435.0 | 748.2 → 836.8 | — |
+| Thor rtr3 | 34.2 → **37.2(+8.8%)** | 115.1 → 125.5 | 195.4 → 206.8 | 284.5 → 296.2 | — |
+| 5090 nvfp4 | 254.5 → **269.5(+5.9%)** | 972.6 → 1056.9 | 1889.9 → 2054.5 | 2528.6 → 2668.7 | 4997 → 5363 |
+| 5090 rtr3 | 221.9 → **240.7(+8.5%)** | 615.2 → 645.2 | 793.5 → 805.3 | 1146.0 → 1117.1 | 1639.5 → 1651.2 |
+
+精度(WikiText-2 全集):nvfp4-LDLQ W4A16 的 KL 0.0303 → 0.0315、PPL 7.6076 → 7.6059;rtr3 的 KL 0.0815 → 0.0828、PPL 7.8807 → 7.8803。
+5090 rtr3 在 M ≥ 8 时的变化(−2.5%~+1.5%)在测量波动内:5090 不同时段之间同一配置能差约 4%,所以只比同一时段的 A/B。
+
+**5090 上新暴露的瓶颈是主机侧。** lm_head kernel 在端到端里同样是 326 µs(bf16 是 693 µs),前后没有空泡,
+但 GPU 每步的空闲时间多了约 86 µs —— GPU 一步缩到约 3.5 ms 后,vLLM 的每步 CPU 开销加上 eager 调用 lm_head 的
+Python 发射开销开始露出来。所以 5090 M=1 只拿到 +5.9%,而不是 kernel 省下的约 10%。Thor 一步 15 ms 以上,主机开销完全藏得住。
+
+**attention 后端(5090,短上下文,同一时段)**:`--attention-backend TRITON_ATTN`(Triton 写的)比默认 FLASH_ATTN
+在 M=1 / 8 / 32 快 3.2% / 2.0% / 1.1%;FLASHINFER 在 M=32 快 5.5%。差距小且依赖上下文长度,没有改默认值,建议按实际负载实测。
+
+**图级融合 pass 的接入点**:vLLM 的 `compilation_config={"inductor_passes": {"post_grad_custom_pre_pass": "<模块.函数>"}}`
+可以把插件自己的 FX pass 挂进 Inductor 流水线,例如把 "add + RMSNorm → nvfp4_linear" 改写成一个 DSL 写的
+"add + RMSNorm + RHT" 融合 kernel。按上表它最多换来 2%~4%,暂未实现。
+
 ## 6. 目录
 
 ```text
@@ -212,6 +266,7 @@ results/2026-12-15/           # 本次 5090 / Thor 的原始输出
 vllm_lamq/
   plugin.py                   # vLLM QuantizationConfig + 三种 LinearMethod
   ops.py                      # torch.library 自定义算子与按 M / 设备分发
+  dsl/w8a16.py                # Triton(MLIR)写的 lm_head W8A16 kernel
   rtr3_codec.py               # rtr3 码本拟合、Viterbi 编码
   csrc/lamq_kernels.cu        # 全部 CUDA 内核
 ```

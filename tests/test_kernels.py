@@ -5,6 +5,7 @@
 3. rht128_nvfp4_quant 与 "rht128 + vLLM scaled_fp4_quant" 对拍(scale 差 ≤1 ULP,填充行全 0)。
 4. rtr3_gemv / rtr3_gemv_pair / rtr3_mma 与 rtr3_dequant + mm 互相对拍,rtr3_linear 各分发分支整体对拍。
 5. NVFP4 LDLQ:H=I 时必须退化为 RTN;相关 H 下代理损失必须低于 RTN。
+6. dsl/w8a16(Triton,lm_head 用)对 int8 反量化 fp32 参考,M=1..300、N/K 非块整数倍、bf16/fp16。
 """
 import sys
 
@@ -223,6 +224,27 @@ _, _, deq_l = ldlq_nvfp4(W, U, gs)
 loss = lambda D: torch.einsum("nk,kj,nj->", W - D, H, W - D).item()
 check("LDLQ 代理损失 < RTN", loss(deq_l) < 0.9 * loss(deq_v),
       f"tr(EHEᵀ): LDLQ {loss(deq_l):.4e} vs RTN {loss(deq_v):.4e} ({loss(deq_l) / loss(deq_v):.2f}×)")
+
+# ---------------------------------------------------------------- 6. Triton W8A16(lm_head)
+print("\n=== 6. dsl/w8a16(Triton,lm_head 用)vs int8 反量化 fp32 参考 ===")
+from vllm_lamq.dsl.w8a16 import quantize_int8_per_row, w8a16_linear  # noqa: E402
+
+for dtype in (torch.bfloat16, torch.float16):
+    for (N, K) in [(1000, 1000), (4100, 3584)]:      # N、K 都不是块大小的整数倍,走 mask 路径
+        w = (torch.randn((N, K), device=dev) * 0.02).to(dtype)
+        q, s = quantize_int8_per_row(w)
+        ok_q = bool((q.abs() <= 127).all()) and torch.allclose(
+            (q.float() * s[:, None]), w.float(), atol=float(s.max()) * 0.51)
+        w_deq = q.float() * s[:, None]
+        worst = 0.0
+        for M in (1, 5, 16, 17, 33, 100, 300):
+            x = torch.randn((M, K), device=dev, dtype=dtype)
+            out = w8a16_linear(x, q, s)
+            ref = x.float() @ w_deq.t()
+            worst = max(worst, rel_err(out, ref) if torch.isfinite(out).all() else float("inf"))
+        tol = 6e-3 if dtype == torch.bfloat16 else 1.5e-3
+        check(f"w8a16 {str(dtype)[6:]} N={N} K={K} M∈1..300", ok_q and worst < tol,
+              f"量化误差≤半步={ok_q} worst rel_err={worst:.2e}")
 
 print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED: {FAILS}'}")
 sys.exit(1 if FAILS else 0)
