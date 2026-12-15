@@ -1,0 +1,85 @@
+=== NVIDIA GeForce RTX 5090 (sm_120, 170 SMs, L2 96 MiB) | 实测 DRAM 读带宽 1525 GB/s ===
+
+=== NVFP4: W4A16 GEMV / W4A16 mma(均含 rht128) vs RHT+激活量化+cutlass FP4 vs BF16 cuBLAS ===
+layer          M |     gemv   GB/s  %BW |      mma  %BW |  cutlass |     bf16 | best ri
+7B qkv         1 |   13.4us    692  45% |   10.3us  59% |   24.5us |   24.9us | auto
+7B qkv         2 |   16.9us    550  36% |   10.4us  59% |   24.4us |   25.6us | auto
+7B qkv         4 |   22.0us    423  28% |   10.5us  58% |   24.4us |   25.7us | auto
+7B qkv         8 |   31.8us    292  19% |   11.2us  54% |   24.3us |   25.7us | auto
+7B qkv        16 |   52.9us    176  12% |   18.8us  32% |   24.3us |   25.8us | auto
+7B o           1 |   12.2us    593  39% |    9.3us  51% |   23.6us |   19.8us | auto
+7B o           2 |   15.4us    469  31% |    9.5us  50% |   24.1us |   23.7us | auto
+7B o           4 |   20.7us    349  23% |    9.5us  50% |   24.1us |   23.7us | auto
+7B o           8 |   30.4us    238  16% |   10.9us  43% |   24.1us |   23.8us | auto
+7B o          16 |   50.9us    142   9% |   16.6us  29% |   23.6us |   23.7us | auto
+7B gate_up     1 |   56.9us   1343  88% |   51.0us  98% |   89.9us |  162.8us | auto
+7B gate_up     2 |   65.0us   1174  77% |   51.0us  98% |   77.2us |  165.9us | auto
+7B gate_up     4 |   96.8us    789  52% |   51.1us  98% |   76.5us |  165.9us | auto
+7B gate_up     8 |  150.2us    508  33% |   51.3us  98% |   85.2us |  166.0us | auto
+7B gate_up    16 |  286.6us    266  17% |  129.9us  39% |   77.0us |  166.3us | auto
+7B down        1 |   30.9us   1238  81% |   28.7us  87% |   65.8us |   86.5us | auto
+7B down        2 |   44.2us    864  57% |   28.9us  87% |   65.8us |   88.5us | auto
+7B down        4 |   62.6us    610  40% |   29.2us  86% |   65.9us |   88.9us | auto
+7B down        8 |   98.9us    386  25% |   31.0us  81% |   66.0us |   89.8us | auto
+7B down       16 |  145.0us    263  17% |   60.4us  41% |   66.3us |  112.7us | auto
+14B qkv        1 |   19.2us   1073  70% |   17.2us  79% |   32.9us |   46.0us | auto
+14B qkv        2 |   27.5us    751  49% |   17.2us  79% |   33.2us |   51.5us | auto
+14B qkv        4 |   38.8us    532  35% |   17.3us  78% |   33.2us |   51.2us | auto
+14B qkv        8 |   61.7us    335  22% |   17.7us  76% |   31.5us |   51.2us | auto
+14B qkv       16 |   99.2us    208  14% |   35.4us  38% |   30.6us |   51.3us | auto
+14B gate_up    1 |   56.4us   1411  93% |   53.7us  97% |   93.4us |  169.1us | auto
+14B gate_up    2 |   72.2us   1103  72% |   53.8us  97% |   93.1us |  192.8us | auto
+14B gate_up    4 |  106.4us    749  49% |   53.7us  97% |   93.2us |  193.0us | auto
+14B gate_up    8 |  180.3us    442  29% |   54.3us  96% |   86.1us |  193.3us | auto
+14B gate_up   16 |  321.0us    248  16% |  124.0us  42% |   83.5us |  194.0us | auto
+14B down       1 |   33.1us   1205  79% |   30.1us  87% |   51.8us |   88.8us | auto
+14B down       2 |   40.6us    980  64% |   30.0us  87% |   51.6us |   91.6us | auto
+14B down       4 |   58.7us    678  44% |   30.4us  86% |   51.6us |   91.7us | auto
+14B down       8 |   95.0us    419  27% |   30.9us  84% |   51.7us |   98.8us | auto
+14B down      16 |  153.1us    260  17% |   57.3us  46% |   51.9us |   99.5us | auto
+7B 全部 28 层线性层合计(ms):
+  M= 1: gemv   3.17 | mma   2.78 | cutlass   5.71 | bf16   8.23
+  M= 2: gemv   3.96 | mma   2.79 | cutlass   5.36 | bf16   8.50
+  M= 4: gemv   5.66 | mma   2.81 | cutlass   5.34 | bf16   8.52
+  M= 8: gemv   8.72 | mma   2.92 | cutlass   5.59 | bf16   8.55
+  M=16: gemv  15.00 | mma   6.32 | cutlass   5.35 | bf16   9.20
+
+=== rtr3:rht128 + rtr3_linear(按 M 自动选 GEMV / 反量化+cuBLAS) ===
+成对查表 GEMV(128 KB smem):不支持(smem/block 不足 128 KB)
+layer          M |     rtr3   GB/s  %BW |     gemv |     pair |   deq+mm
+7B qkv         1 |   10.8us    573  38% |    9.6us |    nanus |   26.0us
+7B qkv         2 |   13.7us    453  30% |   12.5us |    nanus |   27.5us
+7B qkv         4 |   14.4us    430  28% |   13.4us |    nanus |   27.7us
+7B qkv         8 |   24.0us    259  17% |   22.9us |    nanus |   28.4us
+7B qkv        16 |   44.0us    141   9% |   43.1us |    nanus |   29.7us
+7B o           1 |   10.5us    461  30% |    9.3us |    nanus |   21.7us
+7B o           2 |   13.7us    353  23% |   12.5us |    nanus |   24.9us
+7B o           4 |   13.9us    346  23% |   12.7us |    nanus |   24.9us
+7B o           8 |   22.8us    212  14% |   21.6us |    nanus |   25.4us
+7B o          16 |   41.9us    115   8% |   40.7us |    nanus |   26.9us
+7B gate_up     1 |   51.3us    993  65% |   50.5us |    nanus |  332.0us
+7B gate_up     2 |   60.2us    847  56% |   60.0us |    nanus |  362.0us
+7B gate_up     4 |   86.4us    590  39% |   86.9us |    nanus |  364.3us
+7B gate_up     8 |  153.1us    333  22% |  155.0us |    nanus |  366.9us
+7B gate_up    16 |  297.9us    171  11% |  305.0us |    nanus |  372.3us
+7B down        1 |   32.0us    796  52% |   30.9us |    nanus |  192.1us
+7B down        2 |   52.7us    483  32% |   51.5us |    nanus |  216.2us
+7B down        4 |   55.2us    461  30% |   54.5us |    nanus |  215.8us
+7B down        8 |  102.7us    248  16% |  101.3us |    nanus |  220.0us
+7B down       16 |  204.8us    124   8% |  202.6us |    nanus |  260.3us
+14B qkv        1 |   17.9us    768  50% |   16.8us |    nanus |   48.1us
+14B qkv        2 |   20.3us    678  44% |   19.5us |    nanus |   55.2us
+14B qkv        4 |   31.5us    438  29% |   30.4us |    nanus |   55.8us
+14B qkv        8 |   57.7us    239  16% |   56.5us |    nanus |   58.8us
+14B qkv       16 |   88.3us    156  10% |   88.2us |    nanus |   62.0us
+14B gate_up    1 |   58.8us    904  59% |   57.2us |    nanus |  336.8us
+14B gate_up    2 |   67.9us    783  51% |   67.1us |    nanus |  360.8us
+14B gate_up    4 |   94.2us    564  37% |   93.7us |    nanus |  363.7us
+14B gate_up    8 |  174.0us    305  20% |  176.0us |    nanus |  368.9us
+14B gate_up   16 |  319.7us    166  11% |  322.4us |    nanus |  371.7us
+14B down       1 |   33.7us    787  52% |   32.7us |    nanus |  184.6us
+14B down       2 |   39.9us    665  44% |   39.2us |    nanus |  211.8us
+14B down       4 |   46.1us    576  38% |   45.7us |    nanus |  213.1us
+14B down       8 |   81.6us    325  21% |   81.3us |    nanus |  242.4us
+14B down      16 |  158.1us    168  11% |  159.8us |    nanus |  243.5us
+7B 全部 28 层线性层合计(ms): M=1: 2.93, M=2: 3.93, M=4: 4.76, M=8: 8.47, M=16: 16.48

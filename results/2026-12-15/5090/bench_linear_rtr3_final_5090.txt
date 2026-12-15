@@ -1,0 +1,46 @@
+=== NVIDIA GeForce RTX 5090 (sm_120, 170 SMs, L2 96 MiB) | 实测 DRAM 读带宽 1533 GB/s ===
+
+=== rtr3:rht128 + rtr3_linear(按 M 自动选 GEMV / 反量化+cuBLAS) ===
+成对查表 GEMV(128 KB smem):不支持(smem/block 不足 128 KB)
+layer          M |     rtr3   GB/s  %BW |     gemv |     pair |      mma |   deq+mm
+7B qkv         1 |   12.3us    504  33% |   10.9us |    nanus |   11.6us |   27.8us
+7B qkv         2 |   15.3us    406  26% |   13.8us |    nanus |   12.3us |   29.8us
+7B qkv         4 |   16.3us    381  25% |   14.8us |    nanus |   15.8us |   30.0us
+7B qkv         8 |   26.3us    236  15% |   24.0us |    nanus |   26.0us |   29.9us
+7B qkv        16 |   38.1us    163  11% |   44.0us |    nanus |   36.7us |   29.9us
+7B o           1 |   10.5us    458  30% |    9.3us |    nanus |    9.9us |   21.7us
+7B o           2 |   13.6us    354  23% |   12.5us |    nanus |   10.4us |   24.8us
+7B o           4 |   13.8us    350  23% |   12.6us |    nanus |   13.6us |   24.9us
+7B o           8 |   22.8us    212  14% |   21.6us |    nanus |   21.9us |   25.3us
+7B o          16 |   28.9us    167  11% |   40.5us |    nanus |   27.7us |   26.8us
+7B gate_up     1 |   50.8us   1004  65% |   50.0us |    nanus |   59.9us |  332.2us
+7B gate_up     2 |   60.9us    837  55% |   60.4us |    nanus |   67.4us |  362.6us
+7B gate_up     4 |   84.9us    600  39% |   84.0us |    nanus |   99.0us |  365.6us
+7B gate_up     8 |  152.5us    334  22% |  154.6us |    nanus |  173.3us |  368.8us
+7B gate_up    16 |  230.7us    221  14% |  286.9us |    nanus |  229.1us |  374.1us
+7B down        1 |   31.2us    816  53% |   30.1us |    nanus |   37.9us |  191.5us
+7B down        2 |   52.5us    485  32% |   51.3us |    nanus |   41.7us |  215.9us
+7B down        4 |   55.0us    463  30% |   53.8us |    nanus |   54.5us |  217.2us
+7B down        8 |  102.1us    249  16% |  100.9us |    nanus |   94.4us |  218.0us
+7B down       16 |  137.2us    186  12% |  202.7us |    nanus |  135.6us |  260.8us
+14B qkv        1 |   18.0us    766  50% |   16.8us |    nanus |   20.4us |   61.2us
+14B qkv        2 |   20.3us    678  44% |   19.4us |    nanus |   24.2us |   64.3us
+14B qkv        4 |   31.1us    443  29% |   30.1us |    nanus |   33.6us |   66.6us
+14B qkv        8 |   57.4us    240  16% |   56.2us |    nanus |   50.1us |   67.0us
+14B qkv       16 |   76.6us    180  12% |   84.7us |    nanus |   75.4us |   69.8us
+14B gate_up    1 |   54.3us    979  64% |   53.3us |    nanus |   67.3us |  336.5us
+14B gate_up    2 |   66.5us    799  52% |   66.0us |    nanus |   77.2us |  361.2us
+14B gate_up    4 |   93.4us    569  37% |   92.5us |    nanus |  105.4us |  366.5us
+14B gate_up    8 |  173.5us    306  20% |  174.7us |    nanus |  164.9us |  367.1us
+14B gate_up   16 |  244.2us    218  14% |  313.5us |    nanus |  243.4us |  371.6us
+14B down       1 |   33.3us    796  52% |   32.3us |    nanus |   31.1us |  183.9us
+14B down       2 |   39.7us    669  44% |   38.8us |    nanus |   38.8us |  211.4us
+14B down       4 |   46.3us    573  37% |   45.4us |    nanus |   56.1us |  212.3us
+14B down       8 |   80.5us    330  22% |   80.9us |    nanus |   95.6us |  242.3us
+14B down      16 |  133.7us    199  13% |  153.9us |    nanus |  132.4us |  243.1us
+7B 全部 28 层线性层合计(ms):
+  M= 1: rtr3_linear   2.94 | rtr3_mma   3.34
+  M= 2: rtr3_linear   3.98 | rtr3_mma   3.69
+  M= 4: rtr3_linear   4.76 | rtr3_mma   5.12
+  M= 8: rtr3_linear   8.51 | rtr3_mma   8.84
+  M=16: rtr3_linear  12.18 | rtr3_mma  12.02

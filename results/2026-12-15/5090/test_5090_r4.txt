@@ -1,0 +1,45 @@
+=== 1. nvfp4_gemv (W4A16) vs fp32 dequant reference ===
+[PASS] gemv bfloat16 N=3584 K=3584 M∈1..16 (ri∈auto/2/4/8) worst rel_err=1.67e-03
+[PASS] mma  bfloat16 N=3584 K=3584 M∈1..16 worst rel_err=1.67e-03
+[PASS] gemv bfloat16 N=1040 K=1024 M∈1..16 (ri∈auto/2/4/8) worst rel_err=1.70e-03
+[PASS] mma  bfloat16 N=1040 K=1024 M∈1..16 worst rel_err=1.70e-03
+[PASS] gemv bfloat16 N=4608 K=18944 M∈1..16 (ri∈auto/2/4/8) worst rel_err=1.67e-03
+[PASS] mma  bfloat16 N=4608 K=18944 M∈1..16 worst rel_err=1.67e-03
+[PASS] gemv bfloat16 N=256 K=192 M∈1..16 (ri∈auto/2/4/8) worst rel_err=1.70e-03
+[PASS] gemv float16 N=3584 K=3584 M∈1..16 (ri∈auto/2/4/8) worst rel_err=2.11e-04
+[PASS] mma  float16 N=3584 K=3584 M∈1..16 worst rel_err=2.11e-04
+[PASS] gemv float16 N=1040 K=1024 M∈1..16 (ri∈auto/2/4/8) worst rel_err=2.10e-04
+[PASS] mma  float16 N=1040 K=1024 M∈1..16 worst rel_err=2.10e-04
+[PASS] gemv float16 N=4608 K=18944 M∈1..16 (ri∈auto/2/4/8) worst rel_err=2.09e-04
+[PASS] mma  float16 N=4608 K=18944 M∈1..16 worst rel_err=2.09e-04
+[PASS] gemv float16 N=256 K=192 M∈1..16 (ri∈auto/2/4/8) worst rel_err=2.14e-04
+
+=== 2. nvfp4_linear 两条分支 vs fp32 参考 ===
+[PASS] nvfp4_linear N=4608 K=3584 M=1 [mma] rel_err=1.64e-03
+[PASS] nvfp4_linear N=4608 K=3584 M=12 [mma] rel_err=1.66e-03
+[PASS] nvfp4_linear N=4608 K=3584 M=13 [cutlass] rel_err=9.52e-02
+[PASS] nvfp4_linear N=4608 K=3584 M=64 [cutlass] rel_err=9.53e-02
+[PASS] nvfp4_linear N=3584 K=18944 M=1 [mma] rel_err=1.67e-03
+[PASS] nvfp4_linear N=3584 K=18944 M=12 [mma] rel_err=1.68e-03
+[PASS] nvfp4_linear N=3584 K=18944 M=13 [cutlass] rel_err=9.44e-02
+[PASS] nvfp4_linear N=3584 K=18944 M=64 [cutlass] rel_err=9.46e-02
+
+=== 3. rht128_nvfp4_quant vs rht128 + vLLM scaled_fp4_quant ===
+[PASS] fused quant M=1 K=3584 sf exact=99.11% ≤1ulp=100.00% pad_zero=True quant_err fused/ref=0.0960/0.0963
+[PASS] fused quant M=7 K=3584 sf exact=97.96% ≤1ulp=100.00% pad_zero=True quant_err fused/ref=0.0959/0.0959
+[PASS] fused quant M=130 K=4096 sf exact=98.31% ≤1ulp=100.00% pad_zero=True quant_err fused/ref=0.0952/0.0952
+[PASS] fused quant M=16 K=18944 sf exact=98.58% ≤1ulp=100.00% pad_zero=True quant_err fused/ref=0.0955/0.0955
+
+=== 4. rtr3_gemv vs rtr3_dequant + mm ===
+[PASS] rtr3_gemv N=4608 K=3584 (M∈1..16) worst rel_err=2.36e-03
+[PASS] rtr3_mma N=4608 K=3584 (M∈1..16, float LUT) worst rel_err=2.93e-03
+[PASS] rtr3_gemv N=3584 K=18944 (M∈1..16) worst rel_err=2.39e-03
+[PASS] rtr3_mma N=3584 K=18944 (M∈1..16, float LUT) worst rel_err=2.93e-03
+[PASS] rtr3_gemv N=2048 K=1664 (M∈1..16) worst rel_err=2.44e-03
+[PASS] rtr3_linear 分发 (M∈1..64, pair=False) worst rel_err=2.95e-03
+
+=== 5. nvfp4_ldlq_block128 (打包用) ===
+[PASS] LDLQ(H=I) == RTN 逐元素相同 100.00%(差异来自 W 先取整到 bf16 / scale 的 1 ULP)
+[PASS] LDLQ 代理损失 < RTN tr(EHEᵀ): LDLQ 1.0556e+01 vs RTN 1.2968e+01 (0.81×)
+
+ALL PASSED

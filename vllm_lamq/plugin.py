@@ -218,6 +218,12 @@ def _get_lamq_linear_methods():
             layer.scales = torch.nn.Parameter(layer.scales.data.to(torch.float16).contiguous(), requires_grad=False)
             layer.rht_signs = torch.nn.Parameter(layer.rht_signs.data.to(torch.float32).contiguous(), requires_grad=False)
             layer.rtr3_lut = torch.nn.Parameter(layer.rtr3_lut.data.to(torch.float16).contiguous(), requires_grad=False)
+            # Thor 这类 smem ≥ 128 KB/block 的卡:预先展开成对查表(每层 128 KB),decode(rtr3_mma / GEMV)的查表次数减半
+            layer.rtr3_lut2 = None
+            if vllm_lamq.ops.rtr3_pair_lut_supported(layer.qweight.device):
+                layer.rtr3_lut2 = torch.nn.Parameter(
+                    vllm_lamq.ops.rtr3_make_lut2(layer.rtr3_lut.data), requires_grad=False
+                )
 
         def apply(
             self,
@@ -231,7 +237,7 @@ def _get_lamq_linear_methods():
             torch.ops.lamq.rht128(x_2d, layer.rht_signs, x_rot)
 
             out = torch.empty((x_rot.shape[0], layer.N), device=x_rot.device, dtype=x_rot.dtype)
-            torch.ops.lamq.rtr3_linear(x_rot, layer.qweight, layer.scales, layer.rtr3_lut, out)
+            torch.ops.lamq.rtr3_linear(x_rot, layer.qweight, layer.scales, layer.rtr3_lut, out, layer.rtr3_lut2)
             if bias is not None:
                 out = out + bias
             return out.reshape(*orig_shape[:-1], layer.N)
@@ -239,10 +245,12 @@ def _get_lamq_linear_methods():
 
     class LAMQNVFP4LinearMethod(LinearMethodBase):
         def __init__(self, quant_config: LookAtMyQuantConfig):
-            from vllm import _custom_ops as ops
-
+            major, minor = torch.cuda.get_device_capability()
+            if major < 10:
+                raise ValueError(
+                    f"LAMQ nvfp4 needs a Blackwell GPU (sm_100/sm_110/sm_120), got sm_{major}{minor}"
+                )
             self.cfg = quant_config
-            self._ops = ops
 
         def create_weights(
             self,
@@ -309,6 +317,8 @@ def _get_lamq_linear_methods():
             layer.input_global_scale = torch.nn.Parameter(a_gs, requires_grad=False)
             layer.weight_global_scale = torch.nn.Parameter(b_gs, requires_grad=False)
             layer.alpha = torch.nn.Parameter(alpha, requires_grad=False)
+            # decode 的 W4A16 mma 只需要权重这一侧的全局 scale
+            layer.w_inv_gs = torch.nn.Parameter((1.0 / b_gs).contiguous(), requires_grad=False)
 
         def apply(
             self,
@@ -318,15 +328,10 @@ def _get_lamq_linear_methods():
         ) -> torch.Tensor:
             orig_shape = x.shape
             x_2d = x.reshape(-1, layer.K).contiguous()
-            M = x_2d.shape[0]
-            if M == 0:
-                return torch.empty((*orig_shape[:-1], layer.N), device=x.device, dtype=x.dtype)
-            M_pad = ((M + 127) // 128) * 128
-            a_fp4 = torch.empty((M, layer.K // 2), device=x_2d.device, dtype=torch.uint8)
-            a_sf = torch.empty((M_pad, layer.K // 16), device=x_2d.device, dtype=torch.float8_e4m3fn)
-            torch.ops.lamq.rht128_nvfp4_quant(x_2d, layer.rht_signs, layer.input_global_scale, a_fp4, a_sf)
-            out = self._ops.cutlass_scaled_fp4_mm(
-                a_fp4, layer.qweight, a_sf, layer.scales, layer.alpha, x_2d.dtype
+            # M <= 拐点:RHT + W4A16 mma(张量核);否则 RHT+NVFP4 激活量化 + cutlass FP4 GEMM(分支在 op 内部)
+            out = torch.ops.lamq.nvfp4_linear(
+                x_2d, layer.rht_signs, layer.input_global_scale, layer.qweight,
+                layer.scales, layer.alpha, layer.w_inv_gs,
             )
             if bias is not None:
                 out = out + bias

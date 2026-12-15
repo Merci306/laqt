@@ -1,4 +1,6 @@
 import os
+from typing import Optional
+
 import torch
 from . import _C
 
@@ -85,19 +87,180 @@ def _(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut: torch.Ten
     return None
 
 
+_PAIR_LUT_SMEM = 32768 * 4  # 成对查表 128 KB
+
+
+def rtr3_pair_lut_supported(device: torch.device) -> bool:
+    """每 block 可用 smem ≥ 128 KB 的卡(Thor 227 KB)用成对查表 GEMV;5090(99 KB)不行。"""
+    if os.environ.get("LAMQ_RTR3_PAIR_LUT", "1") == "0":
+        return False
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "shared_memory_per_block_optin", 0) >= _PAIR_LUT_SMEM
+
+
+def rtr3_make_lut2(lut: torch.Tensor) -> torch.Tensor:
+    """T2[i] = (LUT[i >> 3], LUT[i & 4095]):相邻两个权重的 12-bit 状态重叠 9 bit,并起来 15 bit。"""
+    idx = torch.arange(32768, device=lut.device)
+    lut = lut.to(torch.float16)
+    return torch.stack((lut[idx >> 3], lut[idx & 4095]), dim=-1).contiguous()
+
+
+@torch.library.custom_op("lamq::rtr3_gemv_pair", mutates_args=("out",))
+def rtr3_gemv_pair(
+    x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut2: torch.Tensor, out: torch.Tensor
+) -> None:
+    _C.rtr3_gemv_pair_forward(x, codes, scales, lut2, out)
+
+
+@rtr3_gemv_pair.register_fake
+def _(x, codes, scales, lut2, out) -> None:
+    return None
+
+
+@torch.library.custom_op("lamq::rtr3_mma", mutates_args=("out",))
+def rtr3_mma(
+    x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut_or_lut2: torch.Tensor, out: torch.Tensor
+) -> None:
+    """M <= 16、K%256==0。lut_or_lut2 传 [4096] 的 LUT 或 [32768, 2] 的成对查表(后者需 128 KB smem)。"""
+    _C.rtr3_mma_forward(x, codes, scales, lut_or_lut2, out)
+
+
+@rtr3_mma.register_fake
+def _(x, codes, scales, lut_or_lut2, out) -> None:
+    return None
+
+
+_RTR3_MMA_ENABLED = os.environ.get("LAMQ_RTR3_MMA", "1") != "0"
+
+
+def _rtr3_mma_ok(M: int, K: int, pair: bool) -> bool:
+    """rtr3_mma 的适用区间(benchmarks/bench_linear.py 实测,7B 全部线性层合计):
+
+    Thor(成对查表):M=1/4/8/16 分别 23.8/28.2/34.7/49.2 ms,成对查表 GEMV 是 28.2/48.2/89.9 ms,
+          M=16 的 反量化+cuBLAS 是 165.5 ms;
+          M>16 时按 16 个 token 一片循环调用,到 M=48 仍比 反量化+cuBLAS(gate_up 单层 3.6 ms)快。
+    5090(float LUT,16 KB/CTA 占掉 L1,x 只能从 L2 反复读):M<=8 不如 GEMV,只在 9..16 用(12.0 vs 16.2 ms)。
+    """
+    if not _RTR3_MMA_ENABLED or K % 256 != 0:
+        return False
+    return M <= 48 if pair else 9 <= M <= 16
+
+
 @torch.library.custom_op("lamq::rtr3_linear", mutates_args=("out",))
 def rtr3_linear(
-    x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut: torch.Tensor, out: torch.Tensor
+    x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut: torch.Tensor, out: torch.Tensor,
+    lut2: Optional[torch.Tensor] = None,
 ) -> None:
-    if x.shape[0] <= _get_rtr3_gemv_max_m(x.device):
-        _C.rtr3_gemv_forward(x, codes, scales, lut, out)
+    M, K = x.shape
+    if M == 0:
+        return
+    if _rtr3_mma_ok(M, K, lut2 is not None):
+        tbl = lut2 if lut2 is not None else lut
+        for m0 in range(0, M, 16):
+            m1 = min(m0 + 16, M)
+            _C.rtr3_mma_forward(x[m0:m1], codes, scales, tbl, out[m0:m1])
+        return
+    if M <= _get_rtr3_gemv_max_m(x.device):
+        if lut2 is not None:
+            _C.rtr3_gemv_pair_forward(x, codes, scales, lut2, out)
+        else:
+            _C.rtr3_gemv_forward(x, codes, scales, lut, out)
     else:
         rtr3_matmul(x, codes, scales, lut, out)
 
 
 @rtr3_linear.register_fake
-def _(x: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, lut: torch.Tensor, out: torch.Tensor) -> None:
+def _(x, codes, scales, lut, out, lut2=None) -> None:
     return None
+
+
+@torch.library.custom_op("lamq::nvfp4_gemv", mutates_args=("out",))
+def nvfp4_gemv(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales_swz: torch.Tensor,
+    w_inv_gs: torch.Tensor,
+    out: torch.Tensor,
+    ri: int = 0,
+) -> None:
+    _C.nvfp4_gemv_forward(x, qweight, scales_swz, w_inv_gs, out, ri)
+
+
+@nvfp4_gemv.register_fake
+def _(x, qweight, scales_swz, w_inv_gs, out, ri: int = 0) -> None:
+    return None
+
+
+@torch.library.custom_op("lamq::nvfp4_mma", mutates_args=("out",))
+def nvfp4_mma(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales_swz: torch.Tensor,
+    w_inv_gs: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    _C.nvfp4_mma_forward(x, qweight, scales_swz, w_inv_gs, out)
+
+
+@nvfp4_mma.register_fake
+def _(x, qweight, scales_swz, w_inv_gs, out) -> None:
+    return None
+
+
+_ENV_NVFP4_MAX_M = os.environ.get("LAMQ_NVFP4_SMALL_M")
+_NVFP4_MAX_M_CACHE: dict[int, int] = {}
+
+
+def _get_nvfp4_small_m(device: torch.device) -> int:
+    """M <= 该值走 W4A16 mma(nvfp4_mma),否则走 "RHT+激活量化 + cutlass FP4 GEMM"。
+
+    拐点按设备实测(benchmarks/bench_linear.py,7B 全部线性层合计):
+      5090:mma 在 M=1..8 是 2.8~2.9 ms、M=12 是 4.9 ms,cutlass 5.3~5.7 ms;M=16 时 mma 6.3 ms 反输
+            (M>8 要两个 n8 tile;推测是 GeForce 卡 fp32 累加的 bf16 张量核吞吐减半,未单独验证)。
+      Thor:mma 在 M=1..8 是 15.3~15.6 ms,cutlass 16.0 ms(已接近带宽);M=16 时 mma 19.1 ms 反输。
+    """
+    if _ENV_NVFP4_MAX_M is not None:
+        return int(_ENV_NVFP4_MAX_M)
+    idx = device.index or 0
+    if idx not in _NVFP4_MAX_M_CACHE:
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        _NVFP4_MAX_M_CACHE[idx] = 12 if sms > 96 else 8
+    return _NVFP4_MAX_M_CACHE[idx]
+
+
+@torch.library.custom_op("lamq::nvfp4_linear", mutates_args=())
+def nvfp4_linear(
+    x: torch.Tensor,
+    signs: torch.Tensor,
+    a_gs: torch.Tensor,
+    qweight: torch.Tensor,
+    scales_swz: torch.Tensor,
+    alpha: torch.Tensor,
+    w_inv_gs: torch.Tensor,
+) -> torch.Tensor:
+    """x: [M, K](未旋转)。分支放在 custom op 内部,torch.compile 不会对 M 做特化。"""
+    M, K = x.shape
+    N = qweight.shape[0]
+    if M == 0:
+        return torch.empty((0, N), device=x.device, dtype=x.dtype)
+    if M <= min(16, _get_nvfp4_small_m(x.device)):
+        x_rot = torch.empty_like(x)
+        _C.rht128_forward(x, signs, x_rot)
+        out = torch.empty((M, N), device=x.device, dtype=x.dtype)
+        _C.nvfp4_mma_forward(x_rot, qweight, scales_swz, w_inv_gs, out)
+        return out
+    from vllm import _custom_ops as vops
+
+    M_pad = (M + 127) // 128 * 128
+    a_fp4 = torch.empty((M, K // 2), device=x.device, dtype=torch.uint8)
+    a_sf = torch.empty((M_pad, K // 16), device=x.device, dtype=torch.float8_e4m3fn)
+    _C.rht128_nvfp4_quant_forward(x, signs, a_gs, a_fp4, a_sf)
+    return vops.cutlass_scaled_fp4_mm(a_fp4, qweight, a_sf, scales_swz, alpha, x.dtype)
+
+
+@nvfp4_linear.register_fake
+def _(x, signs, a_gs, qweight, scales_swz, alpha, w_inv_gs) -> torch.Tensor:
+    return x.new_empty((x.shape[0], qweight.shape[0]))
 
 
 @torch.library.custom_op("lamq::rht128_nvfp4_quant", mutates_args=("out_fp4", "out_sf"))

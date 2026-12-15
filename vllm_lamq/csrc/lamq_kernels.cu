@@ -243,6 +243,104 @@ __global__ void ldlq_block128_kernel(
     for (int k = 0; k < 4; ++k) w_row[lane * 4 + k] = w[k];
 }
 
+// 2b) Warp 级 Block-128 LDLQ,NVFP4 版(E2M1 + 每 16 列一个 E4M3 块 scale)
+//     块 scale 在走到该块第一列时,按"已被前面误差回传更新过"的当前权重求 amax ——
+//     和 GPTQ 分组量化的做法一致。量化用硬件 cvt(RNE + satfinite),与 vLLM scaled_fp4_quant 同口径。
+__device__ __forceinline__ float e2m1_code_to_float(uint32_t code) {
+    const uint32_t mag = code & 7u;
+    const uint32_t e = mag >> 1;
+    const float m = static_cast<float>(mag & 1u);
+    const float v = (e == 0u) ? 0.5f * m : ldexpf(1.0f + 0.5f * m, static_cast<int>(e) - 1);
+    return (code & 8u) ? -v : v;
+}
+
+__global__ void nvfp4_ldlq_block128_kernel(
+    float* __restrict__ W_WORK,
+    const float* __restrict__ HINV,
+    uint8_t* __restrict__ Q_U8,      // [N, K] 4-bit E2M1 码(每字节一个)
+    uint8_t* __restrict__ SF_U8,     // [N, K/16] E4M3 块 scale(线性布局)
+    float* __restrict__ ERR_BLK,
+    const float* __restrict__ GS,    // [1] weight_global_scale
+    int N, int K, int col_offset
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+
+    float* w_row = W_WORK + static_cast<int64_t>(row) * K + col_offset;
+    uint8_t* q_row = Q_U8 + static_cast<int64_t>(row) * K + col_offset;
+    float* e_row = ERR_BLK + static_cast<int64_t>(row) * 128;
+    const float gs = __ldg(GS);
+
+    float w[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = w_row[lane * 4 + k];
+
+    float s_deq = 0.0f, q_scale = 0.0f;
+    for (int j = 0; j < 128; ++j) {
+        const int owner = j >> 2;
+        const int sub = j & 3;
+        if ((j & 15) == 0) {
+            float a = fmaxf(fmaxf(fabsf(w[0]), fabsf(w[1])), fmaxf(fabsf(w[2]), fabsf(w[3])));
+            a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFFu, a, 1));
+            a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFFu, a, 2));
+            const float amax = __shfl_sync(0xFFFFFFFFu, a, owner);  // owner 是该 16 列块的首个 lane
+            const __nv_fp8_storage_t sf = __nv_cvt_float_to_fp8(gs * (amax / 6.0f), __NV_SATFINITE, __NV_E4M3);
+            const __half_raw hr = __nv_cvt_fp8_to_halfraw(sf, __NV_E4M3);
+            const float sf_deq = __half2float(*reinterpret_cast<const __half*>(&hr));
+            s_deq = sf_deq / gs;
+            q_scale = (sf_deq > 0.0f) ? (gs / sf_deq) : 0.0f;
+            if (lane == 0) {
+                SF_U8[static_cast<int64_t>(row) * (K / 16) + ((col_offset + j) >> 4)] = static_cast<uint8_t>(sf);
+            }
+        }
+        const float w_pick = (sub == 0) ? w[0] : ((sub == 1) ? w[1] : ((sub == 2) ? w[2] : w[3]));
+        const float w_j = __shfl_sync(0xFFFFFFFFu, w_pick, owner);
+        const float h_jj = __ldg(HINV + j * 128 + j);
+
+        const uint32_t code = static_cast<uint32_t>(
+            __nv_cvt_float_to_fp4(w_j * q_scale, __NV_E2M1, cudaRoundNearest)) & 0xFu;
+        const float wq = e2m1_code_to_float(code) * s_deq;
+        const float err = (w_j - wq) / h_jj;
+
+        if (lane == owner) {
+            q_row[j] = static_cast<uint8_t>(code);
+            e_row[j] = err;
+            if (sub == 0) w[0] = wq;
+            else if (sub == 1) w[1] = wq;
+            else if (sub == 2) w[2] = wq;
+            else w[3] = wq;
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int c = lane * 4 + k;
+            if (c > j) w[k] -= err * __ldg(HINV + j * 128 + c);
+        }
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) w_row[lane * 4 + k] = w[k];
+}
+
+void nvfp4_ldlq_block128_forward(
+    torch::Tensor w_work, torch::Tensor hinv_blk, torch::Tensor q_u8, torch::Tensor sf_u8,
+    torch::Tensor err_blk, torch::Tensor global_scale, int64_t col_offset
+) {
+    TORCH_CHECK(w_work.is_cuda() && hinv_blk.is_cuda() && q_u8.is_cuda() && sf_u8.is_cuda() && err_blk.is_cuda() && global_scale.is_cuda(), "CUDA required");
+    TORCH_CHECK(w_work.scalar_type() == torch::kFloat32 && hinv_blk.scalar_type() == torch::kFloat32 && global_scale.scalar_type() == torch::kFloat32, "fp32 required");
+    const int N = static_cast<int>(w_work.size(0));
+    const int K = static_cast<int>(w_work.size(1));
+    TORCH_CHECK(K % 128 == 0 && col_offset % 128 == 0 && sf_u8.size(1) == K / 16, "K%128==0, sf [N, K/16]");
+    if (N == 0) return;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(w_work.get_device());
+    nvfp4_ldlq_block128_kernel<<<dim3((N + 3) / 4), dim3(128), 0, stream>>>(
+        w_work.data_ptr<float>(), hinv_blk.data_ptr<float>(), q_u8.data_ptr<uint8_t>(),
+        sf_u8.data_ptr<uint8_t>(), err_blk.data_ptr<float>(), global_scale.data_ptr<float>(),
+        N, K, static_cast<int>(col_offset));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // 3) v3 自适应满载 SMEM-LUT 3-bit rtr3 GEMV（含 170-SM Split-K）
 template <typename scalar_t, int BM, int WARPS, int WP, int MIN_CTAS>
 __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
@@ -457,6 +555,140 @@ __global__ void __launch_bounds__(WARPS * 32, MIN_CTAS) rtr3_gemv_v3_kernel(
                 }
             }
             buf ^= 1;
+        }
+    }
+}
+
+// 3b) rtr3 GEMV "成对查表" 版(Thor 这类每 block 可用 smem ≥ 136 KB 的卡)
+//
+// rtr3 相邻两个权重的 12-bit 状态重叠 9 bit,并起来只有 15 bit:
+//   T2[i] = (LUT[i >> 3], LUT[i & 4095]),32768 项 half2 = 128 KB 常驻 smem,
+// 一次 LDS 取出两个权重,LDS 次数减半。Thor 上原版 GEMV 是 LDS(随机地址 bank 冲突)瓶颈,
+// 只跑到 31% 带宽;5090 每 block 最多 99 KB smem,放不下,继续用原版。
+// 另外 1 个 SM 只放 1 个 CTA(128 KB),靠 PF 级寄存器预取环把在途访存撑起来。
+template <typename scalar_t, int BM, int PF>
+__global__ void __launch_bounds__(1024, 1) rtr3_gemv_pair_kernel(
+    const scalar_t* __restrict__ X,
+    const uint32_t* __restrict__ CODES,
+    const __half* __restrict__ SCALES,
+    const __half2* __restrict__ LUT2,     // [32768]
+    scalar_t* __restrict__ OUT,
+    int M, int N, int K, int WPR
+) {
+    extern __shared__ __align__(16) unsigned char s_raw[];
+    __half2* s_lut2 = reinterpret_cast<__half2*>(s_raw);
+    {
+        const uint4* g4 = reinterpret_cast<const uint4*>(LUT2);
+        uint4* s4 = reinterpret_cast<uint4*>(s_raw);
+        for (int i = threadIdx.x; i < 8192; i += blockDim.x) s4[i] = __ldg(g4 + i);
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nwarps = blockDim.x >> 5;
+    const int m_base = blockIdx.y * BM;
+    const int m_cnt = min(BM, M - m_base);
+    if (m_cnt <= 0) return;
+
+    const int rel = (31 - lane) * 24;
+    const int wi = rel >> 5;
+    const int off = rel & 31;
+    const int num_tiles = K >> 8;
+    const int tail_cols = K - (num_tiles << 8);
+
+    for (int row = blockIdx.x * nwarps + warp; row < N; row += gridDim.x * nwarps) {
+        const uint32_t* rc = CODES + static_cast<int64_t>(row) * WPR;
+        float acc[BM];
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+        // 第 t 个 256 列 tile 的码字从 (K - (t+1)*256)*3 bit 处开始(行内倒序存放)
+        uint32_t ring[PF];
+        #pragma unroll
+        for (int p = 0; p < PF; ++p) {
+            const int wb = ((K - (p + 1) * 256) * 3) >> 5;
+            ring[p] = (p < num_tiles && lane <= 24 && (wb + lane) < WPR) ? __ldg(rc + wb + lane) : 0u;
+        }
+
+        for (int t0 = 0; t0 < num_tiles; t0 += PF) {
+            #pragma unroll
+            for (int p = 0; p < PF; ++p) {
+                const int t = t0 + p;
+                if (t < num_tiles) {
+                    const uint32_t w_cur = ring[p];
+                    const int tn = t + PF;
+                    if (tn < num_tiles) {
+                        const int wbn = ((K - (tn + 1) * 256) * 3) >> 5;
+                        ring[p] = (lane <= 24 && (wbn + lane) < WPR) ? __ldg(rc + wbn + lane) : 0u;
+                    }
+                    const uint32_t lo = __shfl_sync(0xFFFFFFFFu, w_cur, wi);
+                    const uint32_t hi = __shfl_sync(0xFFFFFFFFu, w_cur, wi + 1);
+                    const uint32_t p_lo = __funnelshift_r(lo, hi, off);
+                    const uint32_t bit32 = (hi >> off) & 1u;
+                    const float2 w01 = __half22float2(s_lut2[(p_lo >> 18) | (bit32 << 14)]);
+                    const float2 w23 = __half22float2(s_lut2[(p_lo >> 12) & 0x7FFFu]);
+                    const float2 w45 = __half22float2(s_lut2[(p_lo >> 6) & 0x7FFFu]);
+                    const float2 w67 = __half22float2(s_lut2[p_lo & 0x7FFFu]);
+                    const int col = t * 256 + lane * 8;
+                    #pragma unroll
+                    for (int m = 0; m < BM; ++m) {
+                        if (m < m_cnt) {
+                            float xv[8];
+                            unpack_8<scalar_t>(__ldg(reinterpret_cast<const uint4*>(
+                                X + static_cast<int64_t>(m_base + m) * K + col)), xv);
+                            float a = acc[m];
+                            a = fmaf(w01.x, xv[0], a); a = fmaf(w01.y, xv[1], a);
+                            a = fmaf(w23.x, xv[2], a); a = fmaf(w23.y, xv[3], a);
+                            a = fmaf(w45.x, xv[4], a); a = fmaf(w45.y, xv[5], a);
+                            a = fmaf(w67.x, xv[6], a); a = fmaf(w67.y, xv[7], a);
+                            acc[m] = a;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (tail_cols > 0) {  // 不足 256 列的尾巴存放在行首
+            const int active_lanes = tail_cols >> 3;
+            const int tile_words = (tail_cols * 3) >> 5;
+            const uint32_t w_reg = (lane <= tile_words && lane < WPR) ? __ldg(rc + lane) : 0u;
+            const int rel_t = (lane < active_lanes) ? ((active_lanes - 1 - lane) * 24) : 0;
+            const uint32_t lo = __shfl_sync(0xFFFFFFFFu, w_reg, rel_t >> 5);
+            const uint32_t hi = __shfl_sync(0xFFFFFFFFu, w_reg, (rel_t >> 5) + 1);
+            if (lane < active_lanes) {
+                const int off_t = rel_t & 31;
+                const uint32_t p_lo = __funnelshift_r(lo, hi, off_t);
+                const uint32_t bit32 = (hi >> off_t) & 1u;
+                const float2 w01 = __half22float2(s_lut2[(p_lo >> 18) | (bit32 << 14)]);
+                const float2 w23 = __half22float2(s_lut2[(p_lo >> 12) & 0x7FFFu]);
+                const float2 w45 = __half22float2(s_lut2[(p_lo >> 6) & 0x7FFFu]);
+                const float2 w67 = __half22float2(s_lut2[p_lo & 0x7FFFu]);
+                const int col = (num_tiles << 8) + lane * 8;
+                #pragma unroll
+                for (int m = 0; m < BM; ++m) {
+                    if (m < m_cnt) {
+                        float xv[8];
+                        unpack_8<scalar_t>(__ldg(reinterpret_cast<const uint4*>(
+                            X + static_cast<int64_t>(m_base + m) * K + col)), xv);
+                        float a = acc[m];
+                        a = fmaf(w01.x, xv[0], a); a = fmaf(w01.y, xv[1], a);
+                        a = fmaf(w23.x, xv[2], a); a = fmaf(w23.y, xv[3], a);
+                        a = fmaf(w45.x, xv[4], a); a = fmaf(w45.y, xv[5], a);
+                        a = fmaf(w67.x, xv[6], a); a = fmaf(w67.y, xv[7], a);
+                        acc[m] = a;
+                    }
+                }
+            }
+        }
+
+        const float sc = __half2float(__ldg(SCALES + row));
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc[m];
+            #pragma unroll
+            for (int d = 16; d >= 1; d >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, d);
+            if (lane == m && m < m_cnt) OUT[static_cast<int64_t>(m_base + m) * N + row] = from_f32<scalar_t>(v * sc);
         }
     }
 }
@@ -809,6 +1041,64 @@ void rtr3_gemv_forward(
     }
 }
 
+template <typename scalar_t, int BM>
+static void launch_rtr3_pair(
+    const scalar_t* x, const uint32_t* c, const __half* s, const __half2* lut2, scalar_t* o,
+    int M, int N, int K, int WPR, int sm_count, cudaStream_t stream
+) {
+    constexpr int PF = 4;
+    constexpr int SMEM = 32768 * 4;
+    static bool configured = false;
+    if (!configured) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(rtr3_gemv_pair_kernel<scalar_t, BM, PF>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        configured = true;
+    }
+    const dim3 grid(static_cast<unsigned>(std::min(sm_count, (N + 31) / 32)), static_cast<unsigned>((M + BM - 1) / BM));
+    rtr3_gemv_pair_kernel<scalar_t, BM, PF><<<grid, dim3(1024), SMEM, stream>>>(x, c, s, lut2, o, M, N, K, WPR);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename scalar_t>
+static void dispatch_rtr3_pair(
+    const scalar_t* x, const uint32_t* c, const __half* s, const __half2* lut2, scalar_t* o,
+    int M, int N, int K, int WPR, int sm_count, cudaStream_t stream
+) {
+    if (M == 1) launch_rtr3_pair<scalar_t, 1>(x, c, s, lut2, o, M, N, K, WPR, sm_count, stream);
+    else if (M == 2) launch_rtr3_pair<scalar_t, 2>(x, c, s, lut2, o, M, N, K, WPR, sm_count, stream);
+    else if (M <= 4) launch_rtr3_pair<scalar_t, 4>(x, c, s, lut2, o, M, N, K, WPR, sm_count, stream);
+    else launch_rtr3_pair<scalar_t, 8>(x, c, s, lut2, o, M, N, K, WPR, sm_count, stream);
+}
+
+void rtr3_gemv_pair_forward(
+    torch::Tensor x, torch::Tensor codes, torch::Tensor scales, torch::Tensor lut2, torch::Tensor out
+) {
+    TORCH_CHECK(x.is_cuda() && codes.is_cuda() && scales.is_cuda() && lut2.is_cuda() && out.is_cuda(), "CUDA required");
+    TORCH_CHECK(x.is_contiguous() && codes.is_contiguous() && scales.is_contiguous() && lut2.is_contiguous() && out.is_contiguous(), "Contiguous required");
+    TORCH_CHECK(lut2.scalar_type() == torch::kFloat16 && lut2.numel() == 32768 * 2, "lut2 must be fp16 [32768, 2]");
+    const int M = static_cast<int>(x.size(0));
+    const int K = static_cast<int>(x.size(1));
+    const int N = static_cast<int>(codes.size(0));
+    const int WPR = static_cast<int>(codes.size(1));
+    TORCH_CHECK(K % 32 == 0 && WPR == (K * 3) / 32, "rtr3 requires K%32==0 and WPR == 3*K/32");
+    if (M == 0 || N == 0) return;
+    const int dev = x.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    const int sm_count = get_sm_count(dev);
+    const uint32_t* c_ptr = reinterpret_cast<const uint32_t*>(codes.data_ptr());
+    const __half* s_ptr = reinterpret_cast<const __half*>(scales.data_ptr());
+    const __half2* l_ptr = reinterpret_cast<const __half2*>(lut2.data_ptr());
+    if (x.scalar_type() == torch::kBFloat16) {
+        dispatch_rtr3_pair<__nv_bfloat16>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), c_ptr, s_ptr, l_ptr,
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), M, N, K, WPR, sm_count, stream);
+    } else if (x.scalar_type() == torch::kFloat16) {
+        dispatch_rtr3_pair<__half>(reinterpret_cast<const __half*>(x.data_ptr()), c_ptr, s_ptr, l_ptr,
+            reinterpret_cast<__half*>(out.data_ptr()), M, N, K, WPR, sm_count, stream);
+    } else {
+        TORCH_CHECK(false, "Only bfloat16/float16 supported");
+    }
+}
+
 void rtr3_dequant_forward(
     torch::Tensor codes, torch::Tensor scales, torch::Tensor lut, torch::Tensor w_out
 ) {
@@ -999,10 +1289,716 @@ void rht128_nvfp4_quant_forward(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// 7) NVFP4 W4A16 decode GEMV(M 很小时替代 "激活量化 + cutlass FP4 GEMM")
+//
+// 直接读 cutlass 的 128x4 swizzle 权重 scale,不需要第二份线性布局的 scale:
+//   swizzle 偏移 = ((r_tile * K/64 + k_tile) << 9) + (r_inner << 4) + (r_sub << 2) + k_inner,
+//   行号 row = r_tile*128 + r_sub*32 + r_inner。
+// 所以 r_inner 相同、r_sub = 0..3 的 4 行,在每个 k_tile(64 列 = 4 个 16 元素块)上的 scale
+// 正好是连续 16 字节,一个 uint4 读完。于是:
+//   * 1 个 warp 负责这 4 行,lane 负责 1 个 k_tile(每行 32 字节权重,2 个 uint4)。
+//   * 激活 x 在这 4 行之间复用,x 的读取量和权重读取量相当,而不是 4 倍。
+//   * CTA = 8 warp = RI 个 r_inner × KS 路 K 切分(RI*KS = 8),RI 越小 CTA 越多,给 N 小、K 大的层用。
+// 激活保持 bf16/fp16(不量化,W4A16),乘加与累加全程 fp32。
+__device__ __forceinline__ void dec_fp4x8(uint32_t w, float (&f)[8]) {
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(
+            static_cast<__nv_fp4x2_storage_t>((w >> (8 * b)) & 0xFFu), __NV_E2M1);
+        const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+        f[2 * b] = v.x;      // 低 4 bit = 偶数号元素(与 vLLM scaled_fp4_quant 的打包一致)
+        f[2 * b + 1] = v.y;
+    }
+}
+
+__device__ __forceinline__ float dec_e4m3(uint32_t byte) {
+    const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(byte & 0xFFu), __NV_E4M3);
+    return __half2float(*reinterpret_cast<const __half*>(&hr));
+}
+
+template <typename scalar_t, int BM, int RI>
+__global__ void __launch_bounds__(256) nvfp4_gemv_kernel(
+    const scalar_t* __restrict__ X,      // [M, K]
+    const uint8_t* __restrict__ W,       // [N, K/2],低 nibble 在前
+    const uint8_t* __restrict__ SF,      // cutlass swizzle: [N_pad/128][K/64][32][4][4] 个 E4M3
+    const float* __restrict__ WSCALE,    // [1],= 1 / weight_global_scale
+    scalar_t* __restrict__ OUT,          // [M, N]
+    int M, int N, int K
+) {
+    constexpr int KS = 8 / RI;
+    constexpr int GROUPS = 32 / RI;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int ri = warp % RI;
+    const int ks = warp / RI;
+    const int tile = blockIdx.x / GROUPS;
+    const int r_inner = (blockIdx.x % GROUPS) * RI + ri;
+    const int m0 = blockIdx.y * BM;
+    const int m_cnt = min(BM, M - m0);
+    const int nkt = K >> 6;
+    const int64_t row_bytes = K >> 1;
+
+    int rows[4];
+    bool valid[4];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        rows[s] = tile * 128 + s * 32 + r_inner;
+        valid[s] = rows[s] < N;
+    }
+    const uint8_t* sfp = SF + ((static_cast<int64_t>(tile) * nkt) << 9) + (r_inner << 4);
+
+    float acc[4][BM];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) acc[s][m] = 0.0f;
+    }
+
+    for (int kt = ks * 32 + lane; kt < nkt; kt += 32 * KS) {
+        const uint4 sf4 = __ldg(reinterpret_cast<const uint4*>(sfp + (static_cast<int64_t>(kt) << 9)));
+        const uint32_t sfw[4] = {sf4.x, sf4.y, sf4.z, sf4.w};
+        uint4 wq[4][2];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (valid[s]) {
+                const uint4* p = reinterpret_cast<const uint4*>(W + rows[s] * row_bytes + (kt << 5));
+                wq[s][0] = __ldg(p);
+                wq[s][1] = __ldg(p + 1);
+            } else {
+                wq[s][0] = make_uint4(0u, 0u, 0u, 0u);
+                wq[s][1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        #pragma unroll
+        for (int blk = 0; blk < 4; ++blk) {
+            float wf[4][16];
+            float sc[4];
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const uint4 q = wq[s][blk >> 1];
+                const uint32_t w0 = (blk & 1) ? q.z : q.x;
+                const uint32_t w1 = (blk & 1) ? q.w : q.y;
+                float lo[8], hi[8];
+                dec_fp4x8(w0, lo);
+                dec_fp4x8(w1, hi);
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) { wf[s][e] = lo[e]; wf[s][8 + e] = hi[e]; }
+                sc[s] = dec_e4m3(sfw[s] >> (8 * blk));
+            }
+            #pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                if (m < m_cnt) {
+                    const scalar_t* xp = X + static_cast<int64_t>(m0 + m) * K + (kt << 6) + (blk << 4);
+                    float xa[8], xb[8];
+                    unpack_8<scalar_t>(__ldg(reinterpret_cast<const uint4*>(xp)), xa);
+                    unpack_8<scalar_t>(__ldg(reinterpret_cast<const uint4*>(xp) + 1), xb);
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        float p0 = 0.0f, p1 = 0.0f;
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            p0 = fmaf(wf[s][e], xa[e], p0);
+                            p1 = fmaf(wf[s][8 + e], xb[e], p1);
+                        }
+                        acc[s][m] = fmaf(p0 + p1, sc[s], acc[s][m]);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float v = acc[s][m];
+            #pragma unroll
+            for (int d = 16; d >= 1; d >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, d);
+            acc[s][m] = v;
+        }
+    }
+
+    const float wscale = __ldg(WSCALE);
+    if constexpr (KS == 1) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            #pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                if (lane == s * BM + m && valid[s] && m < m_cnt) {
+                    OUT[static_cast<int64_t>(m0 + m) * N + rows[s]] = from_f32<scalar_t>(acc[s][m] * wscale);
+                }
+            }
+        }
+    } else {
+        __shared__ float s_red[KS][RI][4 * BM];
+        if (lane == 0) {
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                #pragma unroll
+                for (int m = 0; m < BM; ++m) s_red[ks][ri][s * BM + m] = acc[s][m];
+            }
+        }
+        __syncthreads();
+        if (ks == 0 && lane < 4 * BM) {
+            const int s = lane / BM;
+            const int m = lane % BM;
+            float v = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < KS; ++p) v += s_red[p][ri][lane];
+            if (rows[s] < N && m < m_cnt) {
+                OUT[static_cast<int64_t>(m0 + m) * N + rows[s]] = from_f32<scalar_t>(v * wscale);
+            }
+        }
+    }
+}
+
+template <typename scalar_t, int BM, int RI>
+static void launch_nvfp4_gemv(
+    const scalar_t* x, const uint8_t* w, const uint8_t* sf, const float* ws, scalar_t* o,
+    int M, int N, int K, cudaStream_t stream
+) {
+    const int tiles = (N + 127) / 128;
+    dim3 grid(static_cast<unsigned>(tiles * (32 / RI)), static_cast<unsigned>((M + BM - 1) / BM));
+    nvfp4_gemv_kernel<scalar_t, BM, RI><<<grid, dim3(256), 0, stream>>>(x, w, sf, ws, o, M, N, K);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename scalar_t, int BM>
+static void dispatch_nvfp4_gemv_ri(
+    int ri, const scalar_t* x, const uint8_t* w, const uint8_t* sf, const float* ws, scalar_t* o,
+    int M, int N, int K, cudaStream_t stream
+) {
+    if (ri >= 8) launch_nvfp4_gemv<scalar_t, BM, 8>(x, w, sf, ws, o, M, N, K, stream);
+    else if (ri >= 4) launch_nvfp4_gemv<scalar_t, BM, 4>(x, w, sf, ws, o, M, N, K, stream);
+    else launch_nvfp4_gemv<scalar_t, BM, 2>(x, w, sf, ws, o, M, N, K, stream);
+}
+
+// RI 选择:CTA 数 = ceil(N/128) * (32/RI) * ceil(M/BM)。优先 RI=8(K 不切分),
+// CTA 不够铺满 2 轮 SM 时才切 K;切 K 的前提是每路至少有 32 个 k_tile 可分。
+static int pick_nvfp4_ri(int M, int N, int K, int BM, int sm_count) {
+    const int tiles = (N + 127) / 128;
+    const int gy = (M + BM - 1) / BM;
+    const int nkt = K / 64;
+    const int want = 2 * sm_count;
+    if (tiles * 4 * gy >= want || nkt < 64) return 8;
+    if (tiles * 8 * gy >= want || nkt < 128) return 4;
+    return 2;
+}
+
+template <typename scalar_t>
+static void dispatch_nvfp4_gemv(
+    int ri, const scalar_t* x, const uint8_t* w, const uint8_t* sf, const float* ws, scalar_t* o,
+    int M, int N, int K, int sm_count, cudaStream_t stream
+) {
+    const int BM = (M <= 1) ? 1 : (M <= 2) ? 2 : (M <= 4) ? 4 : 8;
+    if (ri <= 0) ri = pick_nvfp4_ri(M, N, K, BM, sm_count);
+    switch (BM) {
+        case 1: dispatch_nvfp4_gemv_ri<scalar_t, 1>(ri, x, w, sf, ws, o, M, N, K, stream); break;
+        case 2: dispatch_nvfp4_gemv_ri<scalar_t, 2>(ri, x, w, sf, ws, o, M, N, K, stream); break;
+        case 4: dispatch_nvfp4_gemv_ri<scalar_t, 4>(ri, x, w, sf, ws, o, M, N, K, stream); break;
+        default: dispatch_nvfp4_gemv_ri<scalar_t, 8>(ri, x, w, sf, ws, o, M, N, K, stream); break;
+    }
+}
+
+void nvfp4_gemv_forward(
+    torch::Tensor x, torch::Tensor qweight, torch::Tensor scales_swz, torch::Tensor w_inv_gs,
+    torch::Tensor out, int64_t ri
+) {
+    TORCH_CHECK(x.is_cuda() && qweight.is_cuda() && scales_swz.is_cuda() && w_inv_gs.is_cuda() && out.is_cuda(), "CUDA required");
+    TORCH_CHECK(x.is_contiguous() && qweight.is_contiguous() && scales_swz.is_contiguous() && out.is_contiguous(), "Contiguous required");
+    TORCH_CHECK(x.dim() == 2 && qweight.dim() == 2, "x: [M, K], qweight: [N, K/2]");
+    const int M = static_cast<int>(x.size(0));
+    const int K = static_cast<int>(x.size(1));
+    const int N = static_cast<int>(qweight.size(0));
+    TORCH_CHECK(K % 64 == 0 && qweight.size(1) == K / 2 && qweight.element_size() == 1, "qweight must be uint8 [N, K/2], K%64==0");
+    const int64_t N_pad = (static_cast<int64_t>(N) + 127) / 128 * 128;
+    TORCH_CHECK(scales_swz.numel() == N_pad * (K / 16) && scales_swz.element_size() == 1, "scales must be swizzled [N_pad, K/16] fp8");
+    TORCH_CHECK(w_inv_gs.scalar_type() == torch::kFloat32 && w_inv_gs.numel() >= 1, "w_inv_gs must be float32 [1]");
+    TORCH_CHECK(out.size(0) == M && out.size(1) == N && out.scalar_type() == x.scalar_type(), "out must be [M, N] with x.dtype");
+    if (M == 0 || N == 0) return;
+
+    const int dev = x.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    const int sm_count = get_sm_count(dev);
+    const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(qweight.data_ptr());
+    const uint8_t* sf_ptr = reinterpret_cast<const uint8_t*>(scales_swz.data_ptr());
+    const float* ws_ptr = w_inv_gs.data_ptr<float>();
+    const int ri_i = static_cast<int>(ri);
+    if (x.scalar_type() == torch::kBFloat16) {
+        dispatch_nvfp4_gemv<__nv_bfloat16>(ri_i,
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), w_ptr, sf_ptr, ws_ptr,
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), M, N, K, sm_count, stream);
+    } else if (x.scalar_type() == torch::kFloat16) {
+        dispatch_nvfp4_gemv<__half>(ri_i,
+            reinterpret_cast<const __half*>(x.data_ptr()), w_ptr, sf_ptr, ws_ptr,
+            reinterpret_cast<__half*>(out.data_ptr()), M, N, K, sm_count, stream);
+    } else {
+        TORCH_CHECK(false, "nvfp4_gemv only supports bfloat16/float16");
+    }
+}
+
+// 8) NVFP4 W4A16 小 batch GEMM(M <= 16),走 mma.sync 张量核
+//
+// * 权重 e2m1 × E4M3 块 scale 最多 6 个有效位,在 f16 / bf16 里都是精确的,所以先解码再乘 scale,
+//   A 操作数就是"精确的反量化权重";激活 x 原样(bf16/fp16)做 B 操作数,fp32 累加 —— 与 W4A16 GEMV 同一数值。
+// * K 维置换:点积对 K 的任意置换不变。m16n8k16 里 lane(g,t) 的逻辑列是 {2t,2t+1,2t+8,2t+9},
+//   把它映射到物理列 {t*32+4j .. t*32+4j+3}(第 j 步),于是每个 lane 每 128 列只需一个
+//   16 字节的连续权重读取 + 一段 64 字节的连续 x 读取,不需要离线重排权重。
+// * 一个 CTA = 8 warp,共同负责 16 行(4 个 r_sub × 4 个相邻 r_inner,在 swizzle 布局里正好是连续 64 字节
+//   的 scale),warp 之间切 K,最后在 smem 里归约。CTA 数 = N/16 × (M>8 ? 不变),足够铺满 170 个 SM。
+template <typename scalar_t>
+__device__ __forceinline__ uint32_t f16x2_to_op(uint32_t h);
+
+template <>
+__device__ __forceinline__ uint32_t f16x2_to_op<__half>(uint32_t h) { return h; }
+
+template <>
+__device__ __forceinline__ uint32_t f16x2_to_op<__nv_bfloat16>(uint32_t h) {
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);  // 6 个有效位,精确
+    return *reinterpret_cast<const uint32_t*>(&b);
+}
+
+template <typename scalar_t>
+__device__ __forceinline__ void mma_16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                          uint32_t b0, uint32_t b1);
+
+template <>
+__device__ __forceinline__ void mma_16816<__nv_bfloat16>(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2,
+                                                         uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <>
+__device__ __forceinline__ void mma_16816<__half>(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2,
+                                                  uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// 权重 / scale 只读一次,不进 L1(L1::no_allocate),把 L1 留给被 16 行反复复用的激活 x。
+// M=16 时 x = 16×K bf16(K=3584 时 114 KB),不加这个提示会被流式权重挤出 L1,改从 L2 反复读。
+__device__ __forceinline__ uint4 ldg_stream_u4(const void* p) {
+    uint4 r;
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
+
+__device__ __forceinline__ uint16_t ldg_stream_u16(const void* p) {
+    uint16_t r;
+    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];\n" : "=h"(r) : "l"(p));
+    return r;
+}
+
+// 2 个 e2m1(1 字节)→ f16x2,再乘 f16x2 的块 scale(精确)
+__device__ __forceinline__ uint32_t dec_fp4x2_scaled(uint32_t byte, __half2 s) {
+    const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte & 0xFFu), __NV_E2M1);
+    const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&hr), s);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+template <typename scalar_t, int NT>
+__global__ void __launch_bounds__(256) nvfp4_mma_kernel(
+    const scalar_t* __restrict__ X,      // [M, K]
+    const uint8_t* __restrict__ W,       // [N, K/2]
+    const uint8_t* __restrict__ SF,      // cutlass swizzle
+    const float* __restrict__ WSCALE,    // [1] = 1 / weight_global_scale
+    scalar_t* __restrict__ OUT,          // [M, N]
+    int M, int N, int K
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int tile = blockIdx.x >> 3;               // 128 行一个 swizzle tile,里面 8 个 CTA
+    const int a_base = (blockIdx.x & 7) << 2;       // 本 CTA 的 4 个相邻 r_inner
+    const int nkt = K >> 6;
+    const int nchunk = K >> 7;
+    const int64_t row_bytes = K >> 1;
+
+    // mma 的第 g 行 / 第 g+8 行 → 真实行号(4 个 r_sub × 4 个 r_inner)
+    const int rs = g & 3;
+    const int ri_a = a_base + (g >> 2);
+    const int ri_b = ri_a + 2;
+    const int row_a = tile * 128 + rs * 32 + ri_a;
+    const int row_b = tile * 128 + rs * 32 + ri_b;
+    const bool va = row_a < N;
+    const bool vb = row_b < N;
+    const uint8_t* wa_p = W + static_cast<int64_t>(row_a) * row_bytes + (t << 4);
+    const uint8_t* wb_p = W + static_cast<int64_t>(row_b) * row_bytes + (t << 4);
+    const uint8_t* sf_tile = SF + ((static_cast<int64_t>(tile) * nkt) << 9);
+    const int sfa_off = (ri_a << 4) + (rs << 2) + ((t & 1) << 1);
+    const int sfb_off = (ri_b << 4) + (rs << 2) + ((t & 1) << 1);
+
+    // B 操作数:lane 的 token 是 g(和 g+8),每 128 列读 32 个连续元素
+    const bool vx0 = g < M;
+    const bool vx1 = (NT > 1) && (g + 8 < M);
+    const scalar_t* x0_p = X + static_cast<int64_t>(g) * K + (t << 5);
+    const scalar_t* x1_p = X + static_cast<int64_t>(g + 8) * K + (t << 5);
+
+    float c[NT][4];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) c[n][i] = 0.0f;
+    }
+
+    for (int ch = warp; ch < nchunk; ch += 8) {
+        const uint4 wa = va ? ldg_stream_u4(wa_p + (ch << 6)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 wb = vb ? ldg_stream_u4(wb_p + (ch << 6)) : make_uint4(0u, 0u, 0u, 0u);
+        const int kt = (ch << 1) + (t >> 1);
+        const uint16_t sa_raw = va ? ldg_stream_u16(sf_tile + (static_cast<int64_t>(kt) << 9) + sfa_off) : 0;
+        const uint16_t sb_raw = vb ? ldg_stream_u16(sf_tile + (static_cast<int64_t>(kt) << 9) + sfb_off) : 0;
+        const __half2_raw sa_hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(sa_raw), __NV_E4M3);
+        const __half2_raw sb_hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(sb_raw), __NV_E4M3);
+        const __half2 sa = *reinterpret_cast<const __half2*>(&sa_hr);
+        const __half2 sb = *reinterpret_cast<const __half2*>(&sb_hr);
+        const __half2 sa0 = __low2half2(sa), sa1 = __high2half2(sa);
+        const __half2 sb0 = __low2half2(sb), sb1 = __high2half2(sb);
+
+        uint4 xr0[4], xr1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            xr0[i] = vx0 ? __ldg(reinterpret_cast<const uint4*>(x0_p + (ch << 7)) + i) : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (NT > 1) {
+                xr1[i] = vx1 ? __ldg(reinterpret_cast<const uint4*>(x1_p + (ch << 7)) + i) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        const uint32_t* wa_w = reinterpret_cast<const uint32_t*>(&wa);
+        const uint32_t* wb_w = reinterpret_cast<const uint32_t*>(&wb);
+        const uint32_t* x0_w = reinterpret_cast<const uint32_t*>(xr0);
+        const uint32_t* x1_w = reinterpret_cast<const uint32_t*>(xr1);
+
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            // 第 j 步:物理元素 4j..4j+3 = 字节 2j、2j+1;所在 16 元素块 = 2t + (j>>2)
+            const __half2 s_a = (j < 4) ? sa0 : sa1;
+            const __half2 s_b = (j < 4) ? sb0 : sb1;
+            const uint32_t wa16 = wa_w[j >> 1] >> ((j & 1) << 4);
+            const uint32_t wb16 = wb_w[j >> 1] >> ((j & 1) << 4);
+            const uint32_t a0 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wa16, s_a));
+            const uint32_t a2 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wa16 >> 8, s_a));
+            const uint32_t a1 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wb16, s_b));
+            const uint32_t a3 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wb16 >> 8, s_b));
+            mma_16816<scalar_t>(c[0], a0, a1, a2, a3, x0_w[2 * j], x0_w[2 * j + 1]);
+            if constexpr (NT > 1) mma_16816<scalar_t>(c[1], a0, a1, a2, a3, x1_w[2 * j], x1_w[2 * j + 1]);
+        }
+    }
+
+    // 8 个 warp 的部分和在 smem 里归约。D 片段:c0/c1 = (行 g, token 2t/2t+1),c2/c3 = (行 g+8, ...)
+    __shared__ float s_red[8][NT][16][8];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        s_red[warp][n][g][2 * t] = c[n][0];
+        s_red[warp][n][g][2 * t + 1] = c[n][1];
+        s_red[warp][n][g + 8][2 * t] = c[n][2];
+        s_red[warp][n][g + 8][2 * t + 1] = c[n][3];
+    }
+    __syncthreads();
+    const float wscale = __ldg(WSCALE);
+    for (int idx = threadIdx.x; idx < NT * 128; idx += 256) {
+        const int n = idx >> 7;
+        const int r = (idx >> 3) & 15;
+        const int col = idx & 7;
+        const int m = n * 8 + col;
+        const int rr = (r < 8) ? r : (r - 8);
+        const int row = tile * 128 + (rr & 3) * 32 + a_base + (rr >> 2) + ((r < 8) ? 0 : 2);
+        if (m < M && row < N) {
+            float v = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) v += s_red[w][n][r][col];
+            OUT[static_cast<int64_t>(m) * N + row] = from_f32<scalar_t>(v * wscale);
+        }
+    }
+}
+
+// 9) rtr3 小 batch GEMM(M <= 16)走 mma.sync 张量核
+//
+// CUDA 核 GEMV 每多一个 token 就多一倍 FMA、每行都重读一遍 x,M=8 时只剩 M=1 的 1/3 吞吐。
+// 这里把 LUT 查出的权重直接组成 mma 的 A 片段(行 scale 留到 fp32 累加器上再乘),x 做 B 片段:
+// * CTA 负责 RG×16 行,每 16 行由 8 个 warp 按 256 列 tile 切 K,最后在 smem 里归约;
+// * lane(g,t) 负责第 g、g+8 行在每个 tile 里的列 [64t, 64t+64)= 8 组 × 8 个权重。
+//   该段码字在 tile 内从第 6(3-t) 个字开始、共 7 个字,第 i 组的 24-bit 窗口偏移是编译期常数 (7-i)*24;
+// * K 维置换:第 s 步(16 个逻辑 k)对应物理列 64t+4s..64t+4s+3,A、B 用同一置换,点积不变;
+// * PAIR=true(Thor):用 128 KB 成对查表,一次 LDS 拿两个相邻权重;否则 16 KB float 表(5090)。
+template <typename scalar_t>
+__device__ __forceinline__ uint32_t pack2_op(float a, float b);
+template <>
+__device__ __forceinline__ uint32_t pack2_op<__nv_bfloat16>(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+template <>
+__device__ __forceinline__ uint32_t pack2_op<__half>(float a, float b) {
+    const __half2 v = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+template <typename scalar_t>
+__device__ __forceinline__ uint32_t half2_to_op(__half2 h);
+template <>
+__device__ __forceinline__ uint32_t half2_to_op<__half>(__half2 h) { return *reinterpret_cast<const uint32_t*>(&h); }
+template <>
+__device__ __forceinline__ uint32_t half2_to_op<__nv_bfloat16>(__half2 h) {
+    const float2 f = __half22float2(h);
+    return pack2_op<__nv_bfloat16>(f.x, f.y);
+}
+
+// 一组 8 个权重(4 对)→ 4 个 A 寄存器(每个 2 元素)
+template <typename scalar_t, bool PAIR>
+__device__ __forceinline__ void rtr3_decode8(const void* s_lut, uint32_t p_lo, uint32_t bit32, uint32_t (&o)[4]) {
+    if constexpr (PAIR) {
+        const __half2* t2 = reinterpret_cast<const __half2*>(s_lut);
+        o[0] = half2_to_op<scalar_t>(t2[(p_lo >> 18) | (bit32 << 14)]);
+        o[1] = half2_to_op<scalar_t>(t2[(p_lo >> 12) & 0x7FFFu]);
+        o[2] = half2_to_op<scalar_t>(t2[(p_lo >> 6) & 0x7FFFu]);
+        o[3] = half2_to_op<scalar_t>(t2[p_lo & 0x7FFFu]);
+    } else {
+        const float* l = reinterpret_cast<const float*>(s_lut);
+        o[0] = pack2_op<scalar_t>(l[(p_lo >> 21) | (bit32 << 11)], l[(p_lo >> 18) & 4095u]);
+        o[1] = pack2_op<scalar_t>(l[(p_lo >> 15) & 4095u], l[(p_lo >> 12) & 4095u]);
+        o[2] = pack2_op<scalar_t>(l[(p_lo >> 9) & 4095u], l[(p_lo >> 6) & 4095u]);
+        o[3] = pack2_op<scalar_t>(l[(p_lo >> 3) & 4095u], l[p_lo & 4095u]);
+    }
+}
+
+template <typename scalar_t, int NT, int RG, bool PAIR>
+__global__ void __launch_bounds__(RG * 256) rtr3_mma_kernel(
+    const scalar_t* __restrict__ X,      // [M, K]
+    const uint32_t* __restrict__ CODES,  // [N, WPR]
+    const __half* __restrict__ SCALES,   // [N]
+    const void* __restrict__ LUT,        // PAIR ? half2[32768] : half[4096]
+    scalar_t* __restrict__ OUT,          // [M, N]
+    int M, int N, int K, int WPR
+) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    constexpr int LUT_BYTES = PAIR ? 32768 * 4 : 4096 * 4;
+    float* s_red = reinterpret_cast<float*>(smem + LUT_BYTES);  // [RG][8][NT][16][8]
+    if constexpr (PAIR) {
+        const uint4* g4 = reinterpret_cast<const uint4*>(LUT);
+        uint4* s4 = reinterpret_cast<uint4*>(smem);
+        for (int i = threadIdx.x; i < LUT_BYTES / 16; i += blockDim.x) s4[i] = __ldg(g4 + i);
+    } else {
+        const __half2* g2 = reinterpret_cast<const __half2*>(LUT);
+        float2* s2 = reinterpret_cast<float2*>(smem);
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x) s2[i] = __half22float2(__ldg(g2 + i));
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int rg = warp >> 3;         // 本 warp 负责 CTA 里第几组 16 行
+    const int ks = warp & 7;          // K 切分序号
+    const int num_tiles = K >> 8;
+    const int w_lane0 = 6 * (3 - t);  // lane 的 7 个码字在 tile 内的起始字
+
+    const bool vx0 = g < M;
+    const bool vx1 = (NT > 1) && (g + 8 < M);
+    const scalar_t* x0_p = X + static_cast<int64_t>(g) * K + (t << 6);
+    const scalar_t* x1_p = X + static_cast<int64_t>(g + 8) * K + (t << 6);
+
+    const int n_blocks = (N + RG * 16 - 1) / (RG * 16);
+    for (int blk = blockIdx.x; blk < n_blocks; blk += gridDim.x) {
+        const int r0 = blk * RG * 16 + rg * 16;
+        const int row_a = r0 + g;
+        const int row_b = r0 + g + 8;
+        const bool va = row_a < N;
+        const bool vb = row_b < N;
+        const uint32_t* ca = CODES + static_cast<int64_t>(va ? row_a : 0) * WPR;
+        const uint32_t* cb = CODES + static_cast<int64_t>(vb ? row_b : 0) * WPR;
+
+        float c[NT][4];
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) c[n][i] = 0.0f;
+        }
+
+        for (int tt = ks; tt < num_tiles; tt += 8) {
+            const int wbase = (((K - (tt + 1) * 256) * 3) >> 5) + w_lane0;
+            uint32_t wa[7], wb[7];
+            #pragma unroll
+            for (int i = 0; i < 7; ++i) {
+                const bool in = (wbase + i) < WPR;  // 行内最后一个 tile 的第 7 个字越界时按 0 处理(与 GEMV 一致)
+                wa[i] = (va && in) ? __ldg(ca + wbase + i) : 0u;
+                wb[i] = (vb && in) ? __ldg(cb + wbase + i) : 0u;
+            }
+            uint4 xr0[8], xr1[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                xr0[i] = vx0 ? __ldg(reinterpret_cast<const uint4*>(x0_p + (tt << 8)) + i) : make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (NT > 1) {
+                    xr1[i] = vx1 ? __ldg(reinterpret_cast<const uint4*>(x1_p + (tt << 8)) + i) : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            const uint32_t* x0w = reinterpret_cast<const uint32_t*>(xr0);
+            const uint32_t* x1w = reinterpret_cast<const uint32_t*>(xr1);
+
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                // 第 i 组 = 列 64t+8i..+7,窗口在 lane 起始字之后 (7-i)*24 bit(i 展开后是常数,
+                // wi 最大 5,所以 wi+1 ≤ 6 总在 7 个字之内)
+                const int rel = (7 - i) * 24;
+                const int wi = rel >> 5;
+                const int off = rel & 31;
+                uint32_t a_lo[4], b_lo[4];
+                rtr3_decode8<scalar_t, PAIR>(smem, __funnelshift_r(wa[wi], wa[wi + 1], off), (wa[wi + 1] >> off) & 1u, a_lo);
+                rtr3_decode8<scalar_t, PAIR>(smem, __funnelshift_r(wb[wi], wb[wi + 1], off), (wb[wi + 1] >> off) & 1u, b_lo);
+                // 两步 mma:前 4 个权重(s=2i)、后 4 个权重(s=2i+1)
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int s = 2 * i + h;
+                    mma_16816<scalar_t>(c[0], a_lo[2 * h], b_lo[2 * h], a_lo[2 * h + 1], b_lo[2 * h + 1],
+                                        x0w[2 * s], x0w[2 * s + 1]);
+                    if constexpr (NT > 1) {
+                        mma_16816<scalar_t>(c[1], a_lo[2 * h], b_lo[2 * h], a_lo[2 * h + 1], b_lo[2 * h + 1],
+                                            x1w[2 * s], x1w[2 * s + 1]);
+                    }
+                }
+            }
+        }
+
+        float* red = s_red + rg * (8 * NT * 128);
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            red[(ks * NT + n) * 128 + g * 8 + 2 * t] = c[n][0];
+            red[(ks * NT + n) * 128 + g * 8 + 2 * t + 1] = c[n][1];
+            red[(ks * NT + n) * 128 + (g + 8) * 8 + 2 * t] = c[n][2];
+            red[(ks * NT + n) * 128 + (g + 8) * 8 + 2 * t + 1] = c[n][3];
+        }
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < RG * NT * 128; idx += blockDim.x) {
+            const int r_g = idx / (NT * 128);
+            const int n = (idx / 128) % NT;
+            const int r = (idx >> 3) & 15;
+            const int col = idx & 7;
+            const int m = n * 8 + col;
+            const int row = blk * RG * 16 + r_g * 16 + r;
+            if (m < M && row < N) {
+                const float* rr = s_red + r_g * (8 * NT * 128);
+                float v = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) v += rr[(w * NT + n) * 128 + r * 8 + col];
+                OUT[static_cast<int64_t>(m) * N + row] = from_f32<scalar_t>(v * __half2float(__ldg(SCALES + row)));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <typename scalar_t, int NT, int RG, bool PAIR>
+static void launch_rtr3_mma(
+    const scalar_t* x, const uint32_t* c, const __half* s, const void* lut, scalar_t* o,
+    int M, int N, int K, int WPR, int sm_count, cudaStream_t stream
+) {
+    constexpr int LUT_BYTES = PAIR ? 32768 * 4 : 4096 * 4;
+    constexpr int SMEM = LUT_BYTES + RG * 8 * NT * 128 * 4;
+    static bool configured = false;
+    if (!configured) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(rtr3_mma_kernel<scalar_t, NT, RG, PAIR>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        configured = true;
+    }
+    const int n_blocks = (N + RG * 16 - 1) / (RG * 16);
+    // PAIR 版每个 CTA 要灌 128 KB 表,常驻网格(每 SM 一个 CTA)循环处理行块;非 PAIR 版直接铺满
+    const int grid = PAIR ? std::min(n_blocks, sm_count) : n_blocks;
+    rtr3_mma_kernel<scalar_t, NT, RG, PAIR><<<dim3(grid), dim3(RG * 256), SMEM, stream>>>(x, c, s, lut, o, M, N, K, WPR);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// lut: PAIR ? fp16 [32768, 2] : fp16 [4096]
+void rtr3_mma_forward(
+    torch::Tensor x, torch::Tensor codes, torch::Tensor scales, torch::Tensor lut, torch::Tensor out
+) {
+    TORCH_CHECK(x.is_cuda() && codes.is_cuda() && scales.is_cuda() && lut.is_cuda() && out.is_cuda(), "CUDA required");
+    TORCH_CHECK(x.is_contiguous() && codes.is_contiguous() && scales.is_contiguous() && lut.is_contiguous() && out.is_contiguous(), "Contiguous required");
+    TORCH_CHECK(lut.scalar_type() == torch::kFloat16 && (lut.numel() == 4096 || lut.numel() == 65536), "lut: fp16 [4096] or pair [32768, 2]");
+    const bool pair = lut.numel() == 65536;
+    const int M = static_cast<int>(x.size(0));
+    const int K = static_cast<int>(x.size(1));
+    const int N = static_cast<int>(codes.size(0));
+    const int WPR = static_cast<int>(codes.size(1));
+    TORCH_CHECK(M <= 16, "rtr3_mma handles M <= 16");
+    TORCH_CHECK(K % 256 == 0 && WPR == (K * 3) / 32, "rtr3_mma requires K%256==0 and WPR == 3*K/32");
+    if (M == 0 || N == 0) return;
+    const int dev = x.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    const int sm = get_sm_count(dev);
+    const uint32_t* c_ptr = reinterpret_cast<const uint32_t*>(codes.data_ptr());
+    const __half* s_ptr = reinterpret_cast<const __half*>(scales.data_ptr());
+    const void* l_ptr = lut.data_ptr();
+#define LAMQ_RTR3_MMA(T)                                                                                   \
+    {                                                                                                      \
+        auto xp = reinterpret_cast<const T*>(x.data_ptr());                                                \
+        auto op = reinterpret_cast<T*>(out.data_ptr());                                                    \
+        if (pair) {                                                                                        \
+            if (M <= 8) launch_rtr3_mma<T, 1, 2, true>(xp, c_ptr, s_ptr, l_ptr, op, M, N, K, WPR, sm, stream); \
+            else launch_rtr3_mma<T, 2, 2, true>(xp, c_ptr, s_ptr, l_ptr, op, M, N, K, WPR, sm, stream);       \
+        } else {                                                                                           \
+            if (M <= 8) launch_rtr3_mma<T, 1, 1, false>(xp, c_ptr, s_ptr, l_ptr, op, M, N, K, WPR, sm, stream); \
+            else launch_rtr3_mma<T, 2, 1, false>(xp, c_ptr, s_ptr, l_ptr, op, M, N, K, WPR, sm, stream);       \
+        }                                                                                                  \
+    }
+    if (x.scalar_type() == torch::kBFloat16) LAMQ_RTR3_MMA(__nv_bfloat16)
+    else if (x.scalar_type() == torch::kFloat16) LAMQ_RTR3_MMA(__half)
+    else TORCH_CHECK(false, "Only bfloat16/float16 supported");
+#undef LAMQ_RTR3_MMA
+}
+
+void nvfp4_mma_forward(
+    torch::Tensor x, torch::Tensor qweight, torch::Tensor scales_swz, torch::Tensor w_inv_gs, torch::Tensor out
+) {
+    TORCH_CHECK(x.is_cuda() && qweight.is_cuda() && scales_swz.is_cuda() && w_inv_gs.is_cuda() && out.is_cuda(), "CUDA required");
+    TORCH_CHECK(x.is_contiguous() && qweight.is_contiguous() && scales_swz.is_contiguous() && out.is_contiguous(), "Contiguous required");
+    const int M = static_cast<int>(x.size(0));
+    const int K = static_cast<int>(x.size(1));
+    const int N = static_cast<int>(qweight.size(0));
+    TORCH_CHECK(M <= 16, "nvfp4_mma handles M <= 16");
+    TORCH_CHECK(K % 128 == 0 && qweight.size(1) == K / 2 && qweight.element_size() == 1, "qweight uint8 [N, K/2], K%128==0");
+    const int64_t N_pad = (static_cast<int64_t>(N) + 127) / 128 * 128;
+    TORCH_CHECK(scales_swz.numel() == N_pad * (K / 16) && scales_swz.element_size() == 1, "scales must be swizzled [N_pad, K/16]");
+    TORCH_CHECK(w_inv_gs.scalar_type() == torch::kFloat32, "w_inv_gs float32");
+    TORCH_CHECK(out.size(0) == M && out.size(1) == N && out.scalar_type() == x.scalar_type(), "out [M, N]");
+    if (M == 0 || N == 0) return;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
+    const dim3 grid(static_cast<unsigned>(N_pad / 16));
+    const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(qweight.data_ptr());
+    const uint8_t* sf_ptr = reinterpret_cast<const uint8_t*>(scales_swz.data_ptr());
+    const float* ws_ptr = w_inv_gs.data_ptr<float>();
+    if (x.scalar_type() == torch::kBFloat16) {
+        auto xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+        auto op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+        if (M <= 8) nvfp4_mma_kernel<__nv_bfloat16, 1><<<grid, 256, 0, stream>>>(xp, w_ptr, sf_ptr, ws_ptr, op, M, N, K);
+        else nvfp4_mma_kernel<__nv_bfloat16, 2><<<grid, 256, 0, stream>>>(xp, w_ptr, sf_ptr, ws_ptr, op, M, N, K);
+    } else if (x.scalar_type() == torch::kFloat16) {
+        auto xp = reinterpret_cast<const __half*>(x.data_ptr());
+        auto op = reinterpret_cast<__half*>(out.data_ptr());
+        if (M <= 8) nvfp4_mma_kernel<__half, 1><<<grid, 256, 0, stream>>>(xp, w_ptr, sf_ptr, ws_ptr, op, M, N, K);
+        else nvfp4_mma_kernel<__half, 2><<<grid, 256, 0, stream>>>(xp, w_ptr, sf_ptr, ws_ptr, op, M, N, K);
+    } else {
+        TORCH_CHECK(false, "nvfp4_mma only supports bfloat16/float16");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("nvfp4_mma_forward", &nvfp4_mma_forward, "NVFP4 W4A16 small-M GEMM via mma.sync (M <= 16)");
+    m.def("rtr3_mma_forward", &rtr3_mma_forward, "3-bit rtr3 small-M GEMM via mma.sync (M <= 16, K%256==0)");
+    m.def("nvfp4_gemv_forward", &nvfp4_gemv_forward, "NVFP4 W4A16 decode GEMV on cutlass-swizzled scales");
     m.def("rht128_forward", &rht128_forward, "Warp-butterfly Block-128 RHT");
     m.def("ldlq_block128_forward", &ldlq_block128_forward, "Warp-level Block-128 LDLQ");
+    m.def("nvfp4_ldlq_block128_forward", &nvfp4_ldlq_block128_forward, "Warp-level Block-128 LDLQ for NVFP4 (E2M1 + E4M3/16)");
     m.def("rtr3_gemv_forward", &rtr3_gemv_forward, "3-bit rtr3 Adaptive SMEM-LUT GEMV");
+    m.def("rtr3_gemv_pair_forward", &rtr3_gemv_pair_forward, "3-bit rtr3 GEMV with 128 KB pair LUT (smem >= 128 KB/block)");
     m.def("rtr3_dequant_forward", &rtr3_dequant_forward, "3-bit rtr3 SMEM-LUT Dequant");
     m.def("rtr3_viterbi_forward", &rtr3_viterbi_forward, "40KB SMEM 12-bit/3-bit Viterbi");
     m.def("rht128_nvfp4_quant_forward", &rht128_nvfp4_quant_forward, "Fused Block-128 RHT + NVFP4 128x4 Swizzle Quant");

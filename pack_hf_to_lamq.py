@@ -151,6 +151,37 @@ def quantize_rot_nvfp4(
     return w_fp4, w_sf_lin, w_rot_q
 
 
+@torch.no_grad()
+def quantize_rot_nvfp4_ldlq(
+    W_rot: torch.Tensor,
+    hinv_pack: tuple[torch.Tensor, torch.Tensor],
+    b_gs: torch.Tensor,
+    store_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """NVFP4 + LDLQ(GPTQ 式误差回传)。输出格式与 quantize_rot_nvfp4 完全相同。"""
+    N, K = W_rot.shape
+    Hinv, dead = hinv_pack
+    W_work = W_rot.float().contiguous()
+    W_work[:, dead] = 0.0
+    q_u8 = torch.empty((N, K), dtype=torch.uint8, device=W_rot.device)
+    sf_u8 = torch.empty((N, K // 16), dtype=torch.uint8, device=W_rot.device)
+    err_blk = torch.empty((N, 128), dtype=torch.float32, device=W_rot.device)
+    gs = b_gs.float().contiguous()
+    for i1 in range(0, K, 128):
+        i2 = i1 + 128
+        hinv_blk = Hinv[i1:i2, i1:i2].contiguous()
+        vllm_lamq._C.nvfp4_ldlq_block128_forward(W_work, hinv_blk, q_u8, sf_u8, err_blk, gs, i1)
+        if i2 < K:
+            W_work[:, i2:] -= err_blk @ Hinv[i1:i2, i2:]
+    del W_work, err_blk
+    w_fp4 = ((q_u8[:, 0::2] & 0xF) | ((q_u8[:, 1::2] & 0xF) << 4)).contiguous()
+    lut = _E2M1_LUT.to(W_rot.device)
+    sf_f32 = sf_u8.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1)
+    w_rot_q = (lut[q_u8.long()] * (sf_f32 / gs)).to(store_dtype).contiguous()
+    del q_u8, sf_f32
+    return w_fp4, sf_u8, w_rot_q
+
+
 def run_layer(layer, h, a_rest, k_rest):
     out = layer(h, *a_rest, **k_rest)
     return out[0] if isinstance(out, tuple) else out
@@ -165,6 +196,8 @@ def main():
     ap.add_argument("--chunk", type=int, default=4)
     ap.add_argument("--cross-alpha", type=float, default=0.5)
     ap.add_argument("--fmt", choices=["marlin4", "rtr3", "nvfp4"], default="rtr3")
+    ap.add_argument("--nvfp4-algo", choices=["ldlq", "rtn"], default="ldlq",
+                    help="nvfp4 权重量化:ldlq = Hessian 误差回传(默认);rtn = 逐块就近取整")
     args = ap.parse_args()
 
     t_all = time.perf_counter()
@@ -313,7 +346,8 @@ def main():
             del sol
             torch.cuda.empty_cache()
 
-            hinv_pack = None if args.fmt == "nvfp4" else build_hinv_psd(H_sym)
+            need_hinv = not (args.fmt == "nvfp4" and args.nvfp4_algo == "rtn")
+            hinv_pack = build_hinv_psd(H_sym) if need_hinv else None
             del H_sym
             torch.cuda.empty_cache()
 
@@ -332,7 +366,10 @@ def main():
                         out_tensors[f"{full_name}.scales"] = scales.cpu().contiguous()
                         out_tensors[f"{full_name}.rht_signs"] = signs.cpu().contiguous()
                     elif args.fmt == "nvfp4":
-                        w_fp4, w_sf_lin, w_rot_q = quantize_rot_nvfp4(W_target, b_gs_t, dtype)
+                        if args.nvfp4_algo == "ldlq":
+                            w_fp4, w_sf_lin, w_rot_q = quantize_rot_nvfp4_ldlq(W_target, hinv_pack, b_gs_t, dtype)
+                        else:
+                            w_fp4, w_sf_lin, w_rot_q = quantize_rot_nvfp4(W_target, b_gs_t, dtype)
                         out_tensors[f"{full_name}.qweight"] = w_fp4.cpu().contiguous()
                         out_tensors[f"{full_name}.scales"] = w_sf_lin.cpu().contiguous()
                         out_tensors[f"{full_name}.rht_signs"] = signs.cpu().contiguous()
@@ -398,6 +435,8 @@ def main():
         "group_size": 128,
         "ignored_layers": sorted(set(ignored_layers)),
     }
+    if args.fmt == "nvfp4":
+        cfg_dict["quantization_config"]["nvfp4_algo"] = args.nvfp4_algo
     (out_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2))
     gen_cfg = getattr(model, "generation_config", None)
     if gen_cfg is not None:

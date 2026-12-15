@@ -17,3 +17,7 @@ __pycache__/
 *.log
 diag*.py
 bench_rtr3_*.py
+
+# 虚拟环境与运行日志
+.venv/
+logs/

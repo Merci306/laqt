@@ -1,0 +1,46 @@
+=== NVIDIA Thor (sm_110, 20 SMs, L2 32 MiB) | 实测 DRAM 读带宽 243 GB/s ===
+
+=== rtr3:rht128 + rtr3_linear(按 M 自动选 GEMV / 反量化+cuBLAS) ===
+成对查表 GEMV(128 KB smem):启用
+layer          M |     rtr3   GB/s  %BW |     gemv |     pair |      mma |   deq+mm
+7B qkv         1 |   77.9us     80  33% |   86.1us |   77.2us |   69.6us |  244.7us
+7B qkv         2 |   86.8us     71  29% |   98.8us |   86.9us |   73.9us |  242.1us
+7B qkv         4 |  131.3us     47  19% |  135.6us |  131.7us |   81.7us |  249.1us
+7B qkv         8 |  235.0us     26  11% |  237.3us |  237.6us |   99.3us |  241.3us
+7B qkv        16 |  269.1us     23   9% |  458.0us |  442.9us |  138.9us |  246.2us
+7B o           1 |   62.1us     78  32% |   69.3us |   60.6us |   54.8us |  150.3us
+7B o           2 |   68.5us     70  29% |   79.3us |   67.4us |   57.7us |  173.6us
+7B o           4 |  100.9us     48  20% |  103.6us |  100.9us |   63.5us |  190.4us
+7B o           8 |  182.4us     26  11% |  182.6us |  183.6us |   76.8us |  184.8us
+7B o          16 |  196.2us     25  10% |  357.7us |  354.4us |  106.7us |  182.4us
+7B gate_up     1 |  548.1us     93  38% |  662.9us |  548.2us |  501.4us | 3604.3us
+7B gate_up     2 |  615.7us     83  34% |  753.8us |  616.4us |  528.0us | 3675.6us
+7B gate_up     4 |  929.6us     55  23% | 1091.9us |  934.7us |  587.2us | 3655.5us
+7B gate_up     8 | 1693.1us     30  12% | 1956.4us | 1694.7us |  718.1us | 3733.8us
+7B gate_up    16 | 3624.1us     14   6% | 3954.4us | 3433.5us | 1011.3us | 3501.5us
+7B down        1 |  318.9us     80  33% |  347.6us |  317.4us |  224.0us | 1864.5us
+7B down        2 |  345.6us     74  30% |  394.6us |  344.3us |  240.3us | 1902.5us
+7B down        4 |  558.5us     46  19% |  515.6us |  556.6us |  274.2us | 1853.1us
+7B down        8 | 1100.7us     23  10% | 1122.0us | 1097.8us |  346.3us | 1865.5us
+7B down       16 | 1820.0us     14   6% | 2069.8us | 2117.7us |  501.6us | 1862.6us
+14B qkv        1 |  160.4us     86  35% |  180.7us |  159.4us |  150.9us | 1000.7us
+14B qkv        2 |  177.1us     78  32% |  205.8us |  175.8us |  159.0us |  898.6us
+14B qkv        4 |  272.5us     51  21% |  293.2us |  275.8us |  176.5us |  982.9us
+14B qkv        8 |  568.2us     24  10% |  581.8us |  570.7us |  214.6us |  949.3us
+14B qkv       16 |  893.5us     15   6% | 1050.1us | 1075.9us |  295.1us |  962.9us
+14B gate_up    1 |  569.5us     93  38% |  684.7us |  568.2us |  545.4us | 3654.5us
+14B gate_up    2 |  634.7us     84  34% |  781.3us |  633.9us |  573.3us | 3752.7us
+14B gate_up    4 |  984.4us     54  22% | 1121.8us |  988.6us |  636.9us | 3629.7us
+14B gate_up    8 | 2057.6us     26  11% | 2141.6us | 2062.7us |  775.8us | 3877.5us
+14B gate_up   16 | 3697.7us     14   6% | 4278.0us | 4134.3us | 1068.9us | 3545.3us
+14B down       1 |  307.6us     86  35% |  340.8us |  307.1us |  220.0us | 1823.5us
+14B down       2 |  330.8us     80  33% |  389.9us |  330.8us |  235.4us | 1819.6us
+14B down       4 |  549.6us     48  20% |  554.9us |  547.8us |  268.9us | 1818.9us
+14B down       8 | 1076.4us     25  10% | 1105.8us | 1074.0us |  339.4us | 1835.3us
+14B down      16 | 1865.1us     14   6% | 2080.9us | 2115.7us |  489.3us | 1844.6us
+7B 全部 28 层线性层合计(ms):
+  M= 1: rtr3_linear  28.20 | rtr3_mma  23.79
+  M= 2: rtr3_linear  31.27 | rtr3_mma  25.19
+  M= 4: rtr3_linear  48.17 | rtr3_mma  28.19
+  M= 8: rtr3_linear  89.92 | rtr3_mma  34.73
+  M=16: rtr3_linear 165.46 | rtr3_mma  49.24

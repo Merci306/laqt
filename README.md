@@ -1,36 +1,202 @@
 # LAQT (vllm_lamq)
 
-## Blackwell (RTX 5090 / sm_120) 适配与实测
+LookAtMyQuant 的 vLLM 插件:随机 Hadamard 旋转(RHT-128)+ 逐层真序列校准(True Sequential + QEP),
+支持三种权重格式,注册为 `--quantization lookatmyquant`,按 `config.json` 里的 `format` 自动路由:
 
-* **测试环境**：NVIDIA GeForce RTX 5090（`sm_120`，170 SMs，32 GiB GDDR7）、CUDA 13.0、PyTorch `2.14.0+cu130`（C++20）、vLLM `0.34.0`。
-* **核心适配**：
-  * 统一单文件内核 `vllm_lamq/csrc/lamq_kernels.cu`（`cudaDeviceGetAttribute` 兼容 CUDA 13.0，C++20 编译）。
-  * `rht128` 升级为零 SMEM 寄存器蝶形实现（单次发射底噪 `2.1 us`，28 层合计 `0.24 ms`）。
-  * 针对 `sm_count > 96` 启用 170-SM 自适应 Split-K、`BM=8` 流式读 `X` 防寄存器溢出，并将 `rtr3_gemv / rtr3_matmul` 拐点自动设为 `M <= 16`（24 GB+ 显卡解包缓冲提升至 128 MB）。
+| 格式 | 位宽 | decode(小 M) | prefill(大 M) |
+|---|---|---|---|
+| `marlin4` | 4-bit 整数, g=128 | vLLM Marlin | vLLM Marlin |
+| `rtr3` | 3-bit Trellis(12-bit 状态 + 4096 项高斯码本) | `rtr3_gemv` / `rtr3_mma` | 反量化 + cuBLAS |
+| `nvfp4` | E2M1 + 每 16 元素 E4M3 scale(4.5 bit/权重) | `nvfp4_mma`(W4A16,张量核) | RHT+激活 NVFP4 量化 + cutlass FP4 GEMM(W4A4) |
 
-### 1. M=1 单层微基准（CUDA Graph）
+本次在 **RTX 5090(sm_120)** 和 **Jetson Thor(sm_110)** 上完成了编译、正确性测试、精度评测、
+单层与端到端性能测试,并做了下面这些优化(数据见后文,全部可用 `tests/`、`benchmarks/` 复现):
 
-| 模型 | 代表层型 | `rht128` | `rtr3_gemv` | BF16 cuBLAS | 加速比 | 3-bit 真实带宽 | 等效 BF16 带宽 |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Qwen2.5-7B (28L) | `gate_up` (`37888×3584`) | 2.2 us | 53.0 us | 153.6 us | **2.78×** | 960.7 GB/s | **4.92 TB/s** |
-| Qwen2.5-7B (28L) | `down_proj` (`3584×18944`) | 2.1 us | 33.5 us | 70.2 us | **1.97×** | 759.1 GB/s | **3.81 TB/s** |
-| Qwen2.5-7B (28L) | **全 28 层线性合计** | 0.24 ms | 3.02 ms | 7.13 ms | **2.19×** | — | — |
-| Qwen2.5-14B (48L) | `gate_up` (`27648×5120`) | 2.2 us | 51.4 us | 160.6 us | **3.00×** | **1,033.1 GB/s** | **5.29 TB/s** |
-| Qwen2.5-14B (48L) | `down_proj` (`5120×13824`) | 2.1 us | 28.7 us | 73.2 us | **2.38×** | 924.5 GB/s | **4.60 TB/s** |
-| Qwen2.5-14B (48L) | **全 48 层线性合计** | 0.41 ms | 5.48 ms | 12.87 ms | **2.19×** | — | — |
+* **NVFP4 decode 走张量核 W4A16(`nvfp4_mma`)**:5090 上 M=1..8 的 7B 全部线性层从 5.3~5.7 ms 降到 2.8~2.9 ms
+  (98% 显存带宽),端到端 M=1 **156 → 254 tok/s**、M=8 **1265 → 1965 tok/s**;同时 decode 不再量化激活,精度更高。
+* **NVFP4 打包加 LDLQ(Hessian 误差回传)**:KL 0.0477 → **0.0303**(W4A16)、0.102 → 0.0859(W4A4)。
+* **rtr3 小 batch 走张量核(`rtr3_mma`)+ Thor 上的成对查表**:Thor 的 7B 线性层 M=1/8/16 从 32.8/98.1/165 ms
+  降到 23.8/34.7/49.2 ms;5090 的 M=16 端到端 882 → 1122 tok/s。
+* 新增 `tests/test_kernels.py`(全部算子对 fp32 参考对拍)、`benchmarks/bench_linear.py`(不受 L2 污染的单层基准)、
+  `benchmarks/bench_vllm_e2e.py`、`eval_ppl_kl.py`(rtr3 / nvfp4 通用)。
 
-### 2. Qwen2.5-7B-Instruct 3-bit `rtr3` 端到端实测（vLLM 0.34.0）
+---
 
-* **权重体积**：`4.64 GB`（BF16 约 `15.2 GB`，打包峰值显存 `8.72 GB`）
-* **WikiText-2 Test（`seq_len=2048`，298,862 tokens）**：
-  * BF16 Reference PPL：`7.4598`
-  * 3-bit `rtr3` PPL：**`7.8807`**（`+0.4209`）
-  * Exact KL(`BF16 || 3-bit`)：**`0.08150 nats/token`**
+## 1. 编译安装
 
-| Batch `M` | 耗时（256 tok/流） | 单流吞吐 | 聚合吞吐 | 路由内核 |
-|---:|---:|---:|---:|---|
-| 1 | 1.10 s | **233.6 tok/s** | **233.6 tok/s** | `rtr3_gemv` (170-SM Split-K) |
-| 4 | 1.64 s | 156.6 tok/s | 626.3 tok/s | `rtr3_gemv` (`BM=4`) |
-| 8 | 2.37 s | 107.9 tok/s | 863.5 tok/s | `rtr3_gemv` (`BM=8`) |
-| 16 | 4.22 s | 60.7 tok/s | 971.4 tok/s | `rtr3_gemv` (`BM=8`) |
-| 32 | 4.98 s | 51.4 tok/s | **1,644.8 tok/s** | `rtr3_matmul` (Deq + cuBLAS) |
+单文件 CUDA 扩展 `vllm_lamq/csrc/lamq_kernels.cu`,C++20。架构必须带 `a` 后缀(FP4/FP8 的硬件 `cvt` 指令只在 `sm_100a/110a/120a` 上可用)。
+
+```bash
+# RTX 5090(x86,conda 环境 vllm:vLLM 0.34.0 / torch 2.14.0+cu130)
+export CUDA_HOME=/usr/local/cuda-13.2 PATH=/usr/local/cuda-13.2/bin:$PATH
+export CXX=g++-11                 # 系统默认 g++ 9 不支持 C++20 的 <compare>,PyTorch 头文件会报错
+TORCH_CUDA_ARCH_LIST="12.0a" pip install -e . --no-build-isolation --no-deps
+
+# Jetson Thor(aarch64,venv:vLLM 0.35.0 / torch 2.14.0+cu130,CUDA 13.2)
+export CUDA_HOME=/usr/local/cuda PATH=/usr/local/cuda/bin:$PATH
+TORCH_CUDA_ARCH_LIST="11.0a" pip install -e . --no-build-isolation --no-deps
+```
+
+5090 上如果不设 `CUDA_HOME`,PATH 上的 `/usr/bin/nvcc` 是 CUDA 10.1,FlashInfer 会以为不支持 sm_120。
+
+## 2. 使用
+
+```bash
+# 打包(WikiText-2 校准,True Sequential + QEP;7B 在 5090 上约 90 s,峰值显存 8.5 GB)
+python pack_hf_to_lamq.py --model Qwen/Qwen2.5-7B-Instruct --out qwen25-7b-rtr3  --fmt rtr3
+python pack_hf_to_lamq.py --model Qwen/Qwen2.5-7B-Instruct --out qwen25-7b-nvfp4 --fmt nvfp4   # 默认 --nvfp4-algo ldlq
+
+# 推理(5090)
+vllm serve qwen25-7b-nvfp4 --quantization lookatmyquant --dtype bfloat16
+# 推理(Thor):vLLM 0.35 默认的 FA2 在 Thor 上启动即崩,必须显式选 FA4
+vllm serve qwen25-7b-nvfp4 --quantization lookatmyquant --dtype bfloat16 \
+  --attention-config '{"backend":"FLASH_ATTN","flash_attn_version":4}'
+```
+
+`nvfp4` 需要 Blackwell(sm_100/110/120);`rtr3`、`marlin4` 在 sm_80 及以上可用。
+
+可调环境变量(默认值都是实测选出来的,一般不用动):
+
+| 变量 | 作用 | 默认 |
+|---|---|---|
+| `LAMQ_NVFP4_SMALL_M` | M 不超过它走 `nvfp4_mma`(W4A16),否则走 cutlass W4A4 | 5090: 12,Thor: 8 |
+| `LAMQ_RTR3_MMA=0` | 关闭 `rtr3_mma` | 开 |
+| `LAMQ_RTR3_PAIR_LUT=0` | 关闭成对查表(仅 smem ≥ 128 KB/block 的卡会启用) | 开 |
+| `LAMQ_RTR3_GEMV_MAX_M` | rtr3 GEMV 与 反量化+cuBLAS 的拐点 | 5090: 16,其余: 8 |
+
+## 3. 测试
+
+```bash
+python tests/test_kernels.py                                   # 正确性:5090 与 Thor 全部 PASS
+python benchmarks/bench_linear.py --fmt all --ms 1,2,4,8,16     # 单层 / 7B 全部线性层
+python benchmarks/bench_vllm_e2e.py --model qwen25-7b-nvfp4 [--attn-fa4]
+python eval_ppl_kl.py --qdir qwen25-7b-nvfp4 --nvfp4-mode w4a16   # 或 w4a4;rtr3 不需要 mode
+```
+
+`test_kernels.py` 覆盖:`nvfp4_gemv`/`nvfp4_mma` 对 fp32 反量化参考(M=1..16、N 非 128 倍数、bf16/fp16)、
+`nvfp4_linear` 两条分支、融合量化核与 vLLM `scaled_fp4_quant` 对拍(scale ≤1 ULP、填充行清零)、
+`rtr3_gemv`/`rtr3_gemv_pair`/`rtr3_mma` 与 `rtr3_dequant + mm` 对拍、`rtr3_linear` 各分发分支(M=1..64)、
+NVFP4 LDLQ(H=I 时必须与 RTN 逐元素相同;相关 H 下代理损失 0.81× RTN)。
+
+## 4. 精度(Qwen2.5-7B-Instruct,WikiText-2 test,seq_len=2048,298,862 tokens,5090)
+
+| 方案 | 体积 | PPL | ΔPPL | KL(BF16‖Q) | Top-1 一致 |
+|---|---:|---:|---:|---:|---:|
+| BF16 | 15.2 GB | 7.4598 | — | — | — |
+| rtr3 3-bit | 4.64 GB | 7.8807 | +0.421 | 0.0815 | 88.03% |
+| nvfp4 RTN,W4A16(decode 数值) | 5.86 GB | 7.6638 | +0.204 | 0.0477 | 89.87% |
+| nvfp4 RTN,W4A4(prefill 数值) | 5.86 GB | 7.9820 | +0.522 | 0.1020 | 85.36% |
+| **nvfp4 LDLQ,W4A16(decode 数值)** | 5.86 GB | **7.6076** | **+0.148** | **0.0303** | **92.50%** |
+| nvfp4 LDLQ,W4A4(prefill 数值) | 5.86 GB | 7.9210 | +0.461 | 0.0859 | 86.84% |
+
+* 体积里 embedding 与 lm_head 保持 bf16(共 2.2 GB)。
+* nvfp4 的两条算法在插件里同时存在:prefill(M 大)把激活也量化成 NVFP4 走 cutlass FP4 GEMM,
+  decode(M 小)激活保持 bf16。激活量化让 KL 大约翻 2.8 倍,所以 decode 改成 W4A16 既更快也更准。
+
+## 5. 性能
+
+### 5.1 端到端(vLLM,Qwen2.5-7B-Instruct,每流输出 256 token,同形状热身一次后取 3 次中位数)
+
+**RTX 5090**(vLLM 0.34.0,FLASH_ATTN),单位 tok/s(聚合):
+
+| M | rtr3 旧 | **rtr3 新** | nvfp4 旧(只有 cutlass) | **nvfp4 新** |
+|---:|---:|---:|---:|---:|
+| 1 | 222 | 232 | 156 | **254** |
+| 2 | 369 | 371 | 310 | **481** |
+| 4 | 632 | 634 | 622 | **972** |
+| 8 | 793 | 797 | 1265 | **1965** |
+| 16 | 882 | **1122** | 2513 | 2605 |
+| 32 | 1643 | 1643 | 4985 | 5129 |
+
+**Jetson Thor**(vLLM 0.35.0,FA4),单位 tok/s(聚合):
+
+| M | rtr3 旧 | **rtr3 新** | nvfp4 旧(只有 cutlass) | nvfp4 新 |
+|---:|---:|---:|---:|---:|
+| 1 | 26.0 | **34.2** | 48.9 | 48.9 |
+| 2 | — | **64.1** | 96.8 | 97.2 |
+| 4 | 69.2 | **116.7** | 195.3 | 195.2 |
+| 8 | 76.9 | **195.4** | 385.0 | 384.9 |
+| 16 | 127.4 | **284.3** | 745.2 | 751.5 |
+
+* Thor 上 rtr3 的瓶颈是 LUT 随机查表的 smem bank 冲突(原版 GEMV 只到 31% 带宽),不是带宽;
+  成对查表 + 张量核后 decode 的单 token 代价几乎不随 M 增长(M=1→16 线性层只从 23.8 涨到 49.2 ms)。
+* Thor 上 nvfp4 的 decode 仍比 rtr3 快(M=1 是 1.4×,M=16 是 2.6×),而且 W4A16 的精度更高;
+  rtr3 的优势只剩体积(4.64 vs 5.86 GB)。
+
+* 5090 上 rtr3 在 M ≤ 8 时代码路径没有变化,"旧/新"两列的差别(如 M=1 的 222 vs 232)是测量波动,幅度约 ±4%。
+* 5090 的 nvfp4 在 M=12 时跑的是 M=16 的 CUDA Graph(vLLM 默认捕获 1,2,4,8,16,24,32,…),所以拐点设 12 和设 8 效果一样。
+* Thor 上 nvfp4 的 cutlass FP4 GEMM 本来就接近带宽上限,`nvfp4_mma` 单层只快约 5%,端到端看不出差别。
+
+### 5.2 7B 全部 28 层线性层合计(单位 ms,含 rht128;`benchmarks/bench_linear.py`)
+
+**RTX 5090**(实测 DRAM 读带宽约 1530 GB/s):
+
+| M | nvfp4 cutlass(旧) | **nvfp4_mma** | nvfp4_gemv(CUDA 核) | rtr3 | BF16 cuBLAS |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 5.71 | **2.78** | 3.17 | 2.94 | 8.23 |
+| 2 | 5.36 | **2.79** | 3.96 | 3.98 | 8.50 |
+| 4 | 5.34 | **2.81** | 5.66 | 4.76 | 8.52 |
+| 8 | 5.59 | **2.92** | 8.72 | 8.51 | 8.55 |
+| 16 | **5.35** | 6.32 | 15.00 | 12.18(旧 16.2) | 9.20 |
+
+**Jetson Thor**(实测 DRAM 读带宽约 245 GB/s):
+
+| M | nvfp4 cutlass(旧) | **nvfp4_mma** | nvfp4_gemv(CUDA 核) | rtr3 旧(GEMV) | **rtr3 新(mma + 成对查表)** | BF16 cuBLAS |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 16.10 | **15.30** | 16.05 | 32.79 | **23.82** | 53.28 |
+| 2 | 16.00 | **15.27** | 30.19 | 37.33 | **25.21** | 52.39 |
+| 4 | 15.98 | **15.31** | 46.16 | 51.90 | **28.15** | 52.56 |
+| 8 | 16.00 | **15.55** | 80.06 | 98.05 | **34.71** | 52.64 |
+| 16 | **16.11** | 19.10 | 154.06 | 165.46 | **49.23** | 53.56 |
+
+nvfp4 在 Thor 上 M ≤ 8 时 cutlass 和 `nvfp4_mma` 都在 95%~98% 带宽(gate_up 单层 305~315 µs ≈ 76 MB / 247 GB/s)。
+
+### 5.3 内核说明
+
+* **`nvfp4_mma`(W4A16,M ≤ 16)**:e2m1 × E4M3 块 scale 最多 6 个有效位,在 f16/bf16 里都精确,
+  所以先解码成精确的反量化权重当 mma 的 A 操作数,激活原样当 B,fp32 累加。利用点积对 K 维置换不变,
+  把 m16n8k16 里 lane(g,t) 的逻辑列 {2t,2t+1,2t+8,2t+9} 映射到物理列 {t·32+4j..+3},于是每个 lane
+  每 128 列只需一个连续 16 字节的权重读取,**不需要离线重排权重**,直接读 cutlass 的 128×4 swizzle scale
+  (CTA 选 4 个 r_sub × 4 个相邻 r_inner 共 16 行,它们的 scale 在 swizzle 布局里正好连续 64 字节)。
+  权重与 scale 用 `ld.global.nc.L1::no_allocate`,把 L1 留给被复用的 x。
+* **`rtr3_mma`(M ≤ 16,K%256==0)**:LUT 查出的权重直接组成 A 片段,行 scale 乘在 fp32 累加器上。
+  lane(g,t) 负责每个 256 列 tile 中第 g/g+8 行的 [64t, 64t+64) 列,对应码字从 tile 内第 6(3-t) 个字开始共 7 个字,
+  8 组的 24-bit 窗口偏移都是编译期常数。
+* **成对查表(Thor)**:rtr3 相邻两个权重的 12-bit 状态重叠 9 bit,并起来 15 bit:
+  `T2[i] = (LUT[i>>3], LUT[i&4095])`,32768 项 half2 = 128 KB 常驻 smem,一次 LDS 取两个权重。
+  只在每 block 可用 smem ≥ 128 KB 的卡上启用(Thor 227 KB;5090 只有 99 KB)。
+* **NVFP4 LDLQ**:`nvfp4_ldlq_block128` 每 warp 一行、每 128 列一块做 GPTQ 式误差回传;每 16 列的 E4M3 块 scale
+  在走到该块第一列时按"已被误差回传更新过"的当前权重求 amax,量化用硬件 RNE `cvt`(与 vLLM 同口径)。
+
+### 5.4 测量方法学与坑
+
+* **旧版单层表(反复读同一份权重)测的是 L2 带宽**:5090 的 L2 有 96 MiB,7B 的 qkv/o_proj 3-bit 只有 5~6 MB、
+  gate_up 也只有 50 MB,整份驻留 L2。`bench_linear.py` 轮转多份权重(总量 ≥ 3×L2)后,7B qkv 的 rtr3 从
+  "960 GB/s" 变成约 500 GB/s;本 README 的数字全部来自新方法。
+* **Thor 上 vLLM 的显存探测会断言失败**("current free memory ... > initial"):统一内存下页缓存回收会让"空闲显存"
+  在探测期间变多。`bench_vllm_e2e` 的运行脚本在每次启动前 `drop_caches` 并重试。
+* **Thor 上的干扰**:同一份 BF16 GEMV 有一次测成 1955 µs(正常 1105 µs),是机器上同时有别的负载;
+  Thor 的 GPU 频率和 EMC 都已锁死(1575 MHz / 4266 MHz),测前务必确认没有别的 GPU/内存负载。
+* **CUDA 核 `nvfp4_gemv` 在 Thor 端到端里比单层基准慢得多**(M=1 端到端 39.7 tok/s,换 `nvfp4_mma` 后 49.0),
+  原因没查清;它已不在默认分发里,只作为参考实现保留在测试和基准中。
+* 5090 上 M=16 时 `nvfp4_mma` 要两个 n8 tile,反而不如 cutlass(6.32 vs 5.35 ms)。推测是 GeForce 卡
+  bf16 张量核在 fp32 累加下吞吐减半,加上 x 被 16 行反复读,未单独验证;Thor 上同样的 M=16 也输(19.1 vs 16.1 ms)。
+
+## 6. 目录
+
+```text
+setup.py                      # CUDA 扩展(C++20)
+pack_hf_to_lamq.py            # 打包:marlin4 / rtr3 / nvfp4(rtn | ldlq)
+eval_ppl_kl.py                # WikiText-2 PPL / KL / Top-1(rtr3 与 nvfp4 两种数值)
+tests/test_kernels.py         # 算子正确性
+benchmarks/bench_linear.py    # 单层 / 7B 线性层合计(轮转权重,避开 L2)
+benchmarks/bench_vllm_e2e.py  # vLLM 端到端吞吐
+results/2026-12-15/           # 本次 5090 / Thor 的原始输出
+vllm_lamq/
+  plugin.py                   # vLLM QuantizationConfig + 三种 LinearMethod
+  ops.py                      # torch.library 自定义算子与按 M / 设备分发
+  rtr3_codec.py               # rtr3 码本拟合、Viterbi 编码
+  csrc/lamq_kernels.cu        # 全部 CUDA 内核
+```
+
+早期在 RTX 3080 Ti(sm_86)上的说明见 `lookatmyquant_vllm_plugin_readme.md`。

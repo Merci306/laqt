@@ -1,0 +1,45 @@
+=== NVIDIA Thor (sm_110, 20 SMs, L2 32 MiB) | 实测 DRAM 读带宽 255 GB/s ===
+
+=== NVFP4: W4A16 GEMV / W4A16 mma(均含 rht128) vs RHT+激活量化+cutlass FP4 vs BF16 cuBLAS ===
+layer          M |     gemv   GB/s  %BW |      mma  %BW |  cutlass |     bf16 | best ri
+7B qkv         1 |   46.7us    199  78% |   43.8us  83% |   47.6us |  134.6us | auto
+7B qkv         2 |   84.2us    110  43% |   44.8us  81% |   47.7us |  131.7us | auto
+7B qkv         4 |  126.0us     74  29% |   44.9us  81% |   47.7us |  133.2us | auto
+7B qkv         8 |  212.5us     44  17% |   45.4us  80% |   47.7us |  133.9us | auto
+7B qkv        16 |  385.7us     24   9% |   58.6us  62% |   47.9us |  132.3us | auto
+7B o           1 |   40.6us    178  70% |   35.7us  80% |   42.9us |  106.4us | auto
+7B o           2 |   67.9us    106  42% |   35.8us  79% |   42.9us |  106.6us | auto
+7B o           4 |  100.5us     72  28% |   36.0us  79% |   42.9us |  107.0us | auto
+7B o           8 |  166.9us     43  17% |   36.7us  77% |   42.9us |  108.3us | auto
+7B o          16 |  312.7us     23   9% |   46.4us  61% |   43.1us |  104.8us | auto
+7B gate_up     1 |  311.6us    245  96% |  305.3us  98% |  314.5us | 1104.9us | auto
+7B gate_up     2 |  580.4us    132  52% |  305.9us  98% |  311.2us | 1079.1us | auto
+7B gate_up     4 |  881.2us     87  34% |  306.8us  98% |  311.1us | 1078.2us | auto
+7B gate_up     8 | 1542.0us     50  19% |  308.9us  97% |  310.5us | 1083.7us | auto
+7B gate_up    16 | 2966.4us     26  10% |  385.7us  78% |  310.9us | 1123.2us | auto
+7B down        1 |  174.5us    219  86% |  161.6us  93% |  170.0us |  557.1us | auto
+7B down        2 |  345.7us    110  43% |  158.8us  94% |  169.8us |  553.6us | auto
+7B down        4 |  541.1us     71  28% |  158.9us  94% |  169.1us |  558.8us | auto
+7B down        8 |  937.8us     41  16% |  164.6us  91% |  170.3us |  554.0us | auto
+7B down       16 | 1837.5us     21   8% |  191.3us  78% |  173.4us |  552.7us | auto
+14B qkv        1 |   99.1us    208  82% |   88.3us  92% |   96.4us |  306.2us | auto
+14B qkv        2 |  174.2us    118  47% |   88.6us  91% |   96.2us |  303.6us | auto
+14B qkv        4 |  268.9us     77  30% |   89.4us  91% |   95.9us |  305.1us | auto
+14B qkv        8 |  485.0us     43  17% |   90.1us  90% |   96.7us |  305.7us | auto
+14B qkv       16 |  918.9us     22   9% |  110.8us  73% |   96.9us |  305.5us | auto
+14B gate_up    1 |  330.0us    241  95% |  315.1us  99% |  327.6us | 1158.8us | auto
+14B gate_up    2 |  619.2us    129  50% |  314.8us  99% |  321.9us | 1151.3us | auto
+14B gate_up    4 |  988.2us     81  32% |  313.9us 100% |  322.1us | 1148.2us | auto
+14B gate_up    8 | 1747.9us     46  18% |  314.7us  99% |  322.5us | 1139.6us | auto
+14B gate_up   16 | 3473.6us     23   9% |  383.0us  82% |  322.7us | 1138.0us | auto
+14B down       1 |  172.1us    231  91% |  168.0us  93% |  174.0us |  573.9us | auto
+14B down       2 |  332.1us    120  47% |  168.1us  93% |  173.1us |  581.3us | auto
+14B down       4 |  517.1us     77  30% |  167.6us  93% |  172.3us |  573.4us | auto
+14B down       8 |  895.2us     44  17% |  171.2us  91% |  174.1us |  572.9us | auto
+14B down      16 | 1772.6us     22   9% |  197.6us  79% |  176.5us |  578.5us | auto
+7B 全部 28 层线性层合计(ms):
+  M= 1: gemv  16.05 | mma  15.30 | cutlass  16.10 | bf16  53.28
+  M= 2: gemv  30.19 | mma  15.27 | cutlass  16.00 | bf16  52.39
+  M= 4: gemv  46.16 | mma  15.31 | cutlass  15.98 | bf16  52.56
+  M= 8: gemv  80.06 | mma  15.55 | cutlass  16.00 | bf16  52.64
+  M=16: gemv 154.06 | mma  19.10 | cutlass  16.11 | bf16  53.56
