@@ -179,8 +179,25 @@ nvfp4 在 Thor 上 M ≤ 8 时 cutlass 和 `nvfp4_mma` 都在 95%~98% 带宽(gat
   Thor 的 GPU 频率和 EMC 都已锁死(1575 MHz / 4266 MHz),测前务必确认没有别的 GPU/内存负载。
 * **CUDA 核 `nvfp4_gemv` 在 Thor 端到端里比单层基准慢得多**(M=1 端到端 39.7 tok/s,换 `nvfp4_mma` 后 49.0),
   原因没查清;它已不在默认分发里,只作为参考实现保留在测试和基准中。
-* 5090 上 M=16 时 `nvfp4_mma` 要两个 n8 tile,反而不如 cutlass(6.32 vs 5.35 ms)。推测是 GeForce 卡
-  bf16 张量核在 fp32 累加下吞吐减半,加上 x 被 16 行反复读,未单独验证;Thor 上同样的 M=16 也输(19.1 vs 16.1 ms)。
+* 5090 上 M=16 时 `nvfp4_mma` 要两个 n8 tile,反而不如 cutlass(6.32 vs 5.35 ms);Thor 上同样的 M=16 也输(19.1 vs 16.1 ms)。
+  原因**不是**张量核吞吐:cuBLAS 用同一条 `mma.sync` bf16/fp32 累加指令(`s16816gemm`)在 5090 上跑到 214 TFLOPS,
+  而 M=16 时 7B 一步只需约 0.2 TFLOP。更可能是 x 被每 16 行重复读取,未深入查。
+
+### 5.5 Thor 的 tcgen05 / 2-SM / 原生 FP4
+
+Thor(sm_110)有第五代张量核(tcgen05 / UMMA)、2-SM 协作(cta_group::2)和原生的块缩放 FP4,prefill 已经全部用上了
+(`benchmarks/bench_prefill_gemm.py`,输出在 `results/2026-12-15/*/prefill_gemm_*.txt`;Qwen2.5-7B gate_up,N=37888,K=3584):
+
+| M | FP4(vLLM cutlass) | FP8(vLLM cutlass) | BF16(cuBLAS) | 实际 kernel |
+|---:|---:|---:|---:|---|
+| 256 | 146 TFLOPS | 99 | 48 | FP4:`SM100_MMA_MXF4_2x1SM_SS` 256×128;BF16:`nvjet_sm110_…_2cta` |
+| 1024 | 335 | 223 | 111 | |
+| 4096 | 399 | 225 | 105 | FP4:`SM100_MMA_MXF4_2x1SM_SS` 256×256 + `TMA_2SM_LOAD_MULTICAST` |
+
+FP4 比 FP8 快 1.5~1.8 倍,说明走的是原生 FP4 数据通路,不是 FP8 套壳。**但 decode(M ≤ 8)用不上这些**:
+7B 全部线性层每步要读 3.67 GB 权重,按 247 GB/s 是 14.9 ms,`nvfp4_mma` 已经 15.3 ms(97%)——再快的张量核也省不掉读权重。
+所以 decode 选了 W4A16(激活不量化,精度更高),prefill 才用原生 FP4。rtr3 是 Trellis 码本值,不是 e2m1,用不了 FP4 张量核;
+它在 Thor 上的瓶颈是 smem 查表,也不是 MMA。
 
 ## 6. 目录
 

@@ -1,0 +1,9 @@
+NVIDIA GeForce RTX 5090 | gate_up N=37888 K=3584 | 单位 TFLOPS
+     M |      FP4 |      FP8 |     BF16 | FP4/FP8 FP8/BF16
+   256 |    927.7 |    359.3 |    193.5 |   2.58   1.86
+  1024 |   1238.6 |    419.9 |    210.0 |   2.95   2.00
+  4096 |   1327.0 |    427.3 |    214.0 |   3.11   2.00
+  8192 |   1344.0 |    430.4 |    213.6 |   3.12   2.01
+kernel(FP4):  cutlass ... MainloopSm120TmaWarpSpecializedBlockScaled ...
+kernel(FP8):  cutlass enable_sm120_family ... MainloopSm120TmaWarpSpecialized ...
+kernel(BF16): cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_64x256_32x4_tn_align8(cuBLAS,mma.sync bf16 / fp32 累加)

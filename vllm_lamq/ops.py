@@ -216,7 +216,8 @@ def _get_nvfp4_small_m(device: torch.device) -> int:
 
     拐点按设备实测(benchmarks/bench_linear.py,7B 全部线性层合计):
       5090:mma 在 M=1..8 是 2.8~2.9 ms、M=12 是 4.9 ms,cutlass 5.3~5.7 ms;M=16 时 mma 6.3 ms 反输
-            (M>8 要两个 n8 tile;推测是 GeForce 卡 fp32 累加的 bf16 张量核吞吐减半,未单独验证)。
+            (M>8 要两个 n8 tile。不是张量核吞吐的问题 —— cuBLAS 的同一条 bf16 mma.sync 在 5090 上有 214 TFLOPS;
+            更可能是 x 被每 16 行重复读取,未深入查)。
       Thor:mma 在 M=1..8 是 15.3~15.6 ms,cutlass 16.0 ms(已接近带宽);M=16 时 mma 19.1 ms 反输。
     """
     if _ENV_NVFP4_MAX_M is not None:

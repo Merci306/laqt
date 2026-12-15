@@ -1,0 +1,11 @@
+NVIDIA Thor | gate_up N=37888 K=3584 | 单位 TFLOPS
+     M |      FP4 |      FP8 |     BF16 | FP4/FP8 FP8/BF16
+   256 |    146.2 |     99.2 |     48.1 |   1.47   2.06
+  1024 |    334.6 |    222.5 |    110.9 |   1.50   2.01
+  4096 |    398.8 |    224.5 |    104.9 |   1.78   2.14
+  8192 |    393.7 |    107.4 |    102.5 |   3.67   1.05
+kernel(FP4,M=256):  cute::SM100_MMA_MXF4_2x1SM_SS<float_e2m1_t, float_ue4m3_t, ..., 256, 128, 16>  + SM100_TMA_2SM_LOAD(_MULTICAST)
+kernel(FP4,M=8192): cute::SM100_MMA_MXF4_2x1SM_SS<..., 256, 256, 16> + SM100_TMA_2SM_LOAD_MULTICAST + PersistentScheduler
+kernel(FP8,M=256):  cute::SM100_MMA_F8F6F4_2x1SM_SS<float_e4m3_t, ..., 128, 128>
+kernel(FP8,M=8192): cute::SM100_MMA_F8F6F4_2x1SM_SS<..., 256, 128>
+kernel(BF16):       nvjet_sm110_tst_128x256_64x6_2x1_2cta_v_bz_TNT(cuBLAS,2cta = 2-SM)
