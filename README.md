@@ -7,7 +7,7 @@ LookAtMyQuant 的 vLLM 插件:随机 Hadamard 旋转(RHT-128)+ 逐层真序列�
 |---|---|---|---|
 | `marlin4` | 4-bit 整数, g=128 | vLLM Marlin | vLLM Marlin |
 | `rtr3` | 3-bit Trellis(12-bit 状态 + 4096 项高斯码本) | `rtr3_gemv` / `rtr3_mma` | 反量化 + cuBLAS |
-| `nvfp4` | E2M1 + 每 16 元素 E4M3 scale(4.5 bit/权重) | `nvfp4_mma`(W4A16,张量核) | RHT+激活 NVFP4 量化 + cutlass FP4 GEMM(W4A4) |
+| `nvfp4` | E2M1 + 每 16 元素 E4M3 scale(4.5 bit/权重) | `nvfp4_mma`(W4A16,张量核,M ≤ 8);5090 上 M = 9..16 用 `nvfp4_mma_rs` | RHT+激活 NVFP4 量化 + cutlass FP4 GEMM(W4A4) |
 
 本次在 **RTX 5090(sm_120)** 和 **Jetson Thor(sm_110)** 上完成了编译、正确性测试、精度评测、
 单层与端到端性能测试,并做了下面这些优化(数据见后文,全部可用 `tests/`、`benchmarks/` 复现):
@@ -25,6 +25,9 @@ LookAtMyQuant 的 vLLM 插件:随机 Hadamard 旋转(RHT-128)+ 逐层真序列�
   qkv bias 融进 GEMM 尾声(每步少 28 个 kernel)、Triton kernel 的按设备调参库(模型加载 51 s → 2.7 s / 77 s → 5.6 s)、
   FileCheck 式 IR 回归测试;端到端 M=4/8 **5090 +2.6% / +2.3%、Thor +2.7% / +3.0%**。可选项:`LAMQ_EMBED=int8`
   (精度不变、KV cache +2.8%)、`LAMQ_LMHEAD=nvfp4`(batch ≤ 8 快 5–11%,但 KL 0.0315 → 0.0601)。
+* **修复 5090 上 batch 9–16 的断崖**(`nvfp4_mma_rs`,§5.8):原 kernel 每个 CTA 都重读整段激活,M=16 时放不进 L1;
+  换成"一个 CTA 128 行共用激活 + 小层切 K + 确定性跨 CTA 归约"后,M=12 / 16 的线性层快 1.47× / 1.36×,
+  端到端 batch 12 / 16 **+21.8% / +21.2%**,而且这段 batch 从 W4A4 回到 W4A16(KL 0.0859 → 0.0303,§4)。
 * 新增 `tests/test_kernels.py`(全部算子对 fp32 参考对拍)、`benchmarks/bench_linear.py`(不受 L2 污染的单层基准)、
   `benchmarks/bench_vllm_e2e.py`、`eval_ppl_kl.py`(rtr3 / nvfp4 通用)。
 
@@ -67,7 +70,9 @@ vllm serve qwen25-7b-nvfp4 --quantization lookatmyquant --dtype bfloat16 \
 
 | 变量 | 作用 | 默认 |
 |---|---|---|
-| `LAMQ_NVFP4_SMALL_M` | M 不超过它走 `nvfp4_mma`(W4A16),否则走 cutlass W4A4 | 5090: 12,Thor: 8 |
+| `LAMQ_NVFP4_SMALL_M` | M 不超过它走 W4A16(M ≤ 8 `nvfp4_mma`,9..16 `nvfp4_mma_rs`),否则走 cutlass W4A4 | 5090: 16,Thor: 8 |
+| `LAMQ_NVFP4_RS=0` | 关闭 M = 9..16 的行切分 kernel(5090 退回旧拐点 12;Thor 本来就不用它) | 开 |
+| `LAMQ_RS_DEPTH` / `LAMQ_RS_SPLITS` | 行切分 kernel 每个 warp 的权重预取深度(1/2)/ 强制切 K 段数(默认按 SM 数自动选) | 2 / 自动 |
 | `LAMQ_RTR3_MMA=0` | 关闭 `rtr3_mma` | 开 |
 | `LAMQ_RTR3_PAIR_LUT=0` | 关闭成对查表(仅 smem ≥ 128 KB/block 的卡会启用) | 开 |
 | `LAMQ_RTR3_GEMV_MAX_M` | rtr3 GEMV 与 反量化+cuBLAS 的拐点 | 5090: 16,其余: 8 |
@@ -181,6 +186,10 @@ nvfp4 在 Thor 上 M ≤ 8 时 cutlass 和 `nvfp4_mma` 都在 95%~98% 带宽(gat
   每 128 列只需一个连续 16 字节的权重读取,**不需要离线重排权重**,直接读 cutlass 的 128×4 swizzle scale
   (CTA 选 4 个 r_sub × 4 个相邻 r_inner 共 16 行,它们的 scale 在 swizzle 布局里正好连续 64 字节)。
   权重与 scale 用 `ld.global.nc.L1::no_allocate`,把 L1 留给被复用的 x。
+* **`nvfp4_mma_rs`(W4A16,5090 上 M = 9..16)**:同样的解码与 K 维置换,换一种分块 —— 一个 CTA 负责一个 128 行
+  swizzle tile,8 个 warp 各算 16 行、共用同一段 x(x 的读取量降到 `nvfp4_mma` 的 1/8);K 再切成 S 段给多个 CTA
+  (tile 数少于 SM 数的小层才切),各段 fp32 部分和写进加载时预留的工作区,最后到达的 CTA 按固定顺序求和后写回并清零计数,
+  结果确定、CUDA Graph 回放安全。见 §5.8。
 * **`rtr3_mma`(M ≤ 16,K%256==0)**:LUT 查出的权重直接组成 A 片段,行 scale 乘在 fp32 累加器上。
   lane(g,t) 负责每个 256 列 tile 中第 g/g+8 行的 [64t, 64t+64) 列,对应码字从 tile 内第 6(3-t) 个字开始共 7 个字,
   8 组的 24-bit 窗口偏移都是编译期常数。
@@ -203,7 +212,8 @@ nvfp4 在 Thor 上 M ≤ 8 时 cutlass 和 `nvfp4_mma` 都在 95%~98% 带宽(gat
   原因没查清;它已不在默认分发里,只作为参考实现保留在测试和基准中。
 * 5090 上 M=16 时 `nvfp4_mma` 要两个 n8 tile,反而不如 cutlass(6.32 vs 5.35 ms);Thor 上同样的 M=16 也输(19.1 vs 16.1 ms)。
   原因**不是**张量核吞吐:cuBLAS 用同一条 `mma.sync` bf16/fp32 累加指令(`s16816gemm`)在 5090 上跑到 214 TFLOPS,
-  而 M=16 时 7B 一步只需约 0.2 TFLOP。更可能是 x 被每 16 行重复读取,未深入查。
+  而 M=16 时 7B 一步只需约 0.2 TFLOP。**已查清并修复(2026-12-16,§5.8)**:每个 CTA 只算 16 行、都要读整段 x,
+  M=16 时 x 放不进 L1,每个 CTA 都从 L2 重读。
 
 ### 5.5 Thor 的 tcgen05 / 2-SM / 原生 FP4
 
@@ -291,6 +301,33 @@ Python 发射开销开始露出来。所以 5090 M=1 只拿到 +5.9%,而不是 k
 端到端(同一时段,原始 → 最终默认,tok/s):5090 M=1/4/8 261.4 → 265.6 / 1008.7 → 1035.4 / 1929.2 → 1973.4(+1.6% / +2.6% / +2.3%);
 Thor 54.35 → 54.45 / 211.3 → 217.05 / 413.05 → 425.3(+0.2% / +2.7% / +3.0%)。
 
+### 5.8 修复 5090 上 batch 9–16 的断崖(`nvfp4_mma_rs`)
+
+**现象**:vLLM 把 batch 9–16 补齐到 CUDA Graph 的 16;5090 上 nvfp4 线性层从 M=8 的 2.72 ms 跳到 M=12 / 16 的 5.03 / 4.75 ms,
+而且 M > 12 切到 cutlass W4A4(KL 0.0859,W4A16 是 0.0303,见 §4)。
+
+**根因**:`nvfp4_mma` 一个 CTA 只算 16 行输出、8 个 warp 沿 K 切分,每个 CTA 都读整段 x。x 的读取量是权重字节的
+2M / (16 × 0.5625) 倍(M=16 时 3.6 倍);M ≤ 8 时 x(K=3584 是 57 KB)放得进 L1、被同一 SM 上的 CTA 共享,
+M=16 时 114 KB 放不进,每个 CTA 都从 L2 重读 —— gate_up 48 → 130 µs。
+
+**修法**:见 §5.3 的 `nvfp4_mma_rs`(一个 CTA 128 行、8 个 warp 共用 x;小层切 K;确定性的跨 CTA 归约)。
+只在 5090 上、M = 9..16 时用;M ≤ 8 仍是 `nvfp4_mma`(那时 x 在 L1 里,原 kernel 更快),
+Thor 上 cutlass FP4 在 M=16 已到 87–94% 带宽、本来就没有断崖,新 kernel 反而更慢(28 层 18.3 vs 15.7 ms),不用。
+
+| 5090,28 层线性层(含 rht128,`roofline_decode.py`) | M=8 | M=12 | M=16 | M=32 |
+|---|---|---|---|---|
+| 修复前 | 2.72 ms | 5.03 ms | 4.75 ms | 4.59 ms |
+| 修复后 | 2.80 ms(同一路径,噪声) | **3.43 ms(1.47×)** | **3.50 ms(1.36×)** | 4.61 ms |
+
+| 5090 端到端(tok/s,ABBA 两次平均,`LAMQ_NVFP4_RS` 0 → 1) | batch 4 | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|
+| 修复前 | 1030 | 1976 | 2027 | 2678 | 3732 | 5254 |
+| 修复后 | 1033 | 1975 | **2468(+21.8%)** | **3247(+21.2%)** | 3908(噪声内) | 5259 |
+
+batch 8 → 16 的吞吐从只涨 1.36 倍变成涨 1.64 倍,而且 batch 9–16 留在 W4A16。
+还没到底:新分块下 gate_up 只到 ~70% 带宽(原 kernel 在 M=8 时 93%),预取深度 1/2/4、切 K 段数都改变不了,原因未查清
+(扫描结果见 `results/2026-12-16/rs/`)。
+
 ## 6. 目录
 
 ```text
@@ -303,6 +340,7 @@ tests/test_ir.py              # IR 级回归:张量核指令 / cp.async / 寄存
 benchmarks/bench_linear.py    # 单层 / 7B 线性层合计(轮转权重,避开 L2)
 benchmarks/roofline_decode.py # 带宽上限、每 kernel 固定开销、逐层 roofline
 benchmarks/bench_pdl.py       # PDL / 预取 A/B(112 对 rht128→mma,交替测)
+benchmarks/bench_rs.py        # nvfp4_mma vs nvfp4_mma_rs(预取深度 × 切 K 段数)vs cutlass,M = 8..16
 benchmarks/tune_lm_head.py    # lm_head Triton kernel 调参(写回 dsl/pretuned.json)+ 各格式对比
 benchmarks/jit_startup.py     # JIT 启动耗时:autotune vs 调参库,冷 / 热缓存
 benchmarks/nsys_bubbles.py    # nsys sqlite → 按衔接类型拆 kernel 空泡

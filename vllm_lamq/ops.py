@@ -208,26 +208,64 @@ def _(x, qweight, scales_swz, w_inv_gs, out, bias=None) -> None:
     return None
 
 
+@torch.library.custom_op("lamq::nvfp4_mma_rs", mutates_args=("out",))
+def nvfp4_mma_rs(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales_swz: torch.Tensor,
+    w_inv_gs: torch.Tensor,
+    out: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    splits: int = -1,
+) -> None:
+    """行切分版(一个 CTA 算 128 行、8 个 warp 共用 x,K 再切 splits 段),M ≤ 16;splits ≤ 0 用自动启发式。"""
+    _C.nvfp4_mma_rs_forward(x, qweight, scales_swz, w_inv_gs, out, bias, splits)
+
+
+@nvfp4_mma_rs.register_fake
+def _(x, qweight, scales_swz, w_inv_gs, out, bias=None, splits: int = -1) -> None:
+    return None
+
+
+def nvfp4_rs_reserve(device: torch.device, N: int, K: int) -> None:
+    """加载权重时按层调用,预留 nvfp4_mma_rs 的切 K 工作区(CUDA Graph 捕获期间不能分配)。"""
+    _C.nvfp4_rs_reserve(device.index if device.index is not None else torch.cuda.current_device(), N, K)
+
+
+# M = 9..16 在 SM 多的卡(5090)上走行切分版 nvfp4_mma_rs(仍是 W4A16);LAMQ_NVFP4_RS=0 退回旧行为
+# (9..12 走旧 NT=2 kernel,13..16 走 cutlass W4A4)。Thor 上 cutlass 本来就到 87–94% 带宽,行切分版更慢,不用。
+_NVFP4_RS = os.environ.get("LAMQ_NVFP4_RS", "1") != "0"
+_RS_DEV_CACHE: dict[int, bool] = {}
+
+
+def _use_nvfp4_rs(device: torch.device) -> bool:
+    idx = device.index or 0
+    if idx not in _RS_DEV_CACHE:
+        _RS_DEV_CACHE[idx] = _NVFP4_RS and torch.cuda.get_device_properties(device).multi_processor_count > 96
+    return _RS_DEV_CACHE[idx]
+
+
 _FUSE_BIAS = os.environ.get("LAMQ_FUSE_BIAS", "1") != "0"
 _ENV_NVFP4_MAX_M = os.environ.get("LAMQ_NVFP4_SMALL_M")
 _NVFP4_MAX_M_CACHE: dict[int, int] = {}
 
 
 def _get_nvfp4_small_m(device: torch.device) -> int:
-    """M <= 该值走 W4A16 mma(nvfp4_mma),否则走 "RHT+激活量化 + cutlass FP4 GEMM"。
+    """M <= 该值走 W4A16(M ≤ 8 用 nvfp4_mma,9..16 用 nvfp4_mma_rs),否则走 "RHT+激活量化 + cutlass FP4 GEMM"(W4A4)。
 
-    拐点按设备实测(benchmarks/bench_linear.py,7B 全部线性层合计):
-      5090:mma 在 M=1..8 是 2.8~2.9 ms、M=12 是 4.9 ms,cutlass 5.3~5.7 ms;M=16 时 mma 6.3 ms 反输
-            (M>8 要两个 n8 tile。不是张量核吞吐的问题 —— cuBLAS 的同一条 bf16 mma.sync 在 5090 上有 214 TFLOPS;
-            更可能是 x 被每 16 行重复读取,未深入查)。
-      Thor:mma 在 M=1..8 是 15.3~15.6 ms,cutlass 16.0 ms(已接近带宽);M=16 时 mma 19.1 ms 反输。
+    旧拐点(只有 nvfp4_mma 时,benchmarks/bench_linear.py,7B 全部线性层合计):
+      5090:mma 在 M=1..8 是 2.8~2.9 ms、M=12 是 4.9 ms,cutlass 5.3~5.7 ms;M=16 时 mma 6.3 ms 反输 → 12;
+      Thor:mma 在 M=1..8 是 15.3~15.6 ms,cutlass 16.0 ms(已接近带宽);M=16 时 mma 19.1 ms 反输 → 8。
+    原因:nvfp4_mma 一个 CTA 只算 16 行,每个 CTA 都读整段 x,M=16 时 x 放不进 L1,每个 CTA 都从 L2 重读。
+    行切分版 nvfp4_mma_rs 把 x 的读取量降到 1/8:5090 上 M=16 的线性层 4.74 ms(cutlass)→ 3.42 ms,
+    而且 batch 9..16(CUDA Graph 补齐到 16)留在 W4A16 → 5090 拐点是 16。Thor 不用它,拐点仍是 8。
     """
     if _ENV_NVFP4_MAX_M is not None:
         return int(_ENV_NVFP4_MAX_M)
     idx = device.index or 0
     if idx not in _NVFP4_MAX_M_CACHE:
         sms = torch.cuda.get_device_properties(device).multi_processor_count
-        _NVFP4_MAX_M_CACHE[idx] = 12 if sms > 96 else 8
+        _NVFP4_MAX_M_CACHE[idx] = 16 if _use_nvfp4_rs(device) else (12 if sms > 96 else 8)
     return _NVFP4_MAX_M_CACHE[idx]
 
 
@@ -257,7 +295,11 @@ def nvfp4_linear(
         x_rot = torch.empty_like(x)
         _C.rht128_forward(x, signs, x_rot)
         out = torch.empty((M, N), device=x.device, dtype=x.dtype)
-        _C.nvfp4_mma_forward(x_rot, qweight, scales_swz, w_inv_gs, out, bias if _FUSE_BIAS else None)
+        b = bias if _FUSE_BIAS else None
+        if M > 8 and _use_nvfp4_rs(x.device):
+            _C.nvfp4_mma_rs_forward(x_rot, qweight, scales_swz, w_inv_gs, out, b, -1)
+        else:
+            _C.nvfp4_mma_forward(x_rot, qweight, scales_swz, w_inv_gs, out, b)
         if bias is not None and not _FUSE_BIAS:
             out += bias
         return out

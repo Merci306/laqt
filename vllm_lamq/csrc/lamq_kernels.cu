@@ -1,6 +1,7 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -1829,6 +1830,195 @@ __global__ void __launch_bounds__(256) nvfp4_mma_kernel(
     }
 }
 
+// 8b) nvfp4 小 M 的"行切分 + 跨 CTA 切 K"版本(修 5090 上 batch 9–16 的断崖)
+//
+// 上面的 nvfp4_mma_kernel:一个 CTA 只算 16 行输出,8 个 warp 沿 K 切分,所以每个 CTA 都要把整段 x(M×K)读一遍,
+// x 的读取量 = 权重字节 × 2M / (16 × 0.5625):M=8 时 1.8 倍、M=16 时 3.6 倍。M ≤ 8 时 x(K=3584 是 57 KB)
+// 放得进 L1、被同一 SM 上的 CTA 共享;M=16 时 114 KB 放不进,每个 CTA 都从 L2 重读 —— 5090 上 gate_up 48 → 121 µs。
+// 这里换分块:
+//   * 一个 CTA = 一个 128 行的 swizzle tile(blockIdx.x),8 个 warp 各算其中 16 行(warp w 对应原 kernel 里
+//     tile 内第 w 个 CTA 的行),共用同一段 K —— x 被 8 个 warp 复用,读取量降到 1/8,而且一段 K 的 x 放得进 L1;
+//   * K 再切成 S = gridDim.y 段,让 qkv / o / down 这种 N 小的层也有足够多的 CTA;
+//   * S > 1 时各段把 fp32 部分和写进工作区 WS[S][N_pad][16],最后一个到达的 CTA(按 tile 原子计数)
+//     按固定顺序 s = 0..S-1 求和、乘 scale、加 bias、写回,再把计数清零 —— 结果确定(不用浮点原子加),
+//     CUDA Graph 回放安全(工作区 / 计数器在加载时一次分配,见 nvfp4_rs_reserve)。
+//   * 每个 warp 用深度为 P(1 / 2)的寄存器环形缓冲预取权重。
+// 实测(benchmarks/bench_rs.py):5090 上 M=16 的 28 层合计 3.42 ms(cutlass W4A4 4.74 ms、原 kernel 6.28 ms),
+// 但 gate_up 只到 ~70% 带宽(原 kernel 在 M=8 时 93%),M ≤ 8 时也比原 kernel 慢 —— 预取深度 1/2/4、切 K 段数都改变不了,
+// 瓶颈在这种分块本身(CTA 少、每个 SM 只有 1–2 个),没有查清,所以只在 M = 9..16 用它。
+// Thor 上它在所有 M 都不如 cutlass(Thor 的 cutlass FP4 在 M=16 已到 87–94% 带宽,本来就没有断崖),不用。
+static constexpr int RS_MAX_SPLITS = 16;
+
+template <typename scalar_t, int NT, int P>
+__global__ void __launch_bounds__(256) nvfp4_mma_rs_kernel(
+    const scalar_t* __restrict__ X,      // [M, K]
+    const uint8_t* __restrict__ W,       // [N, K/2]
+    const uint8_t* __restrict__ SF,      // cutlass swizzle
+    const float* __restrict__ WSCALE,    // [1]
+    const scalar_t* __restrict__ BIAS,   // [N] 或 nullptr
+    scalar_t* __restrict__ OUT,          // [M, N]
+    float* __restrict__ WS,              // [S, N_pad, 16](S > 1 时)
+    int* __restrict__ CNT,               // [N_pad / 128](S > 1 时,调用前后都是 0)
+    int M, int N, int K
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int tile = blockIdx.x;
+    const int split = blockIdx.y;
+    const int S = gridDim.y;
+    const int a_base = warp << 2;
+    const int nkt = K >> 6;
+    const int nchunk = K >> 7;
+    const int ch0 = (split * nchunk) / S;
+    const int ch1 = ((split + 1) * nchunk) / S;
+    const int64_t row_bytes = K >> 1;
+
+    const int rs = g & 3;
+    const int ri_a = a_base + (g >> 2);
+    const int ri_b = ri_a + 2;
+    const int row_a = tile * 128 + rs * 32 + ri_a;
+    const int row_b = tile * 128 + rs * 32 + ri_b;
+    const bool va = row_a < N;
+    const bool vb = row_b < N;
+    const uint8_t* wa_p = W + static_cast<int64_t>(row_a) * row_bytes + (t << 4);
+    const uint8_t* wb_p = W + static_cast<int64_t>(row_b) * row_bytes + (t << 4);
+    const uint8_t* sf_tile = SF + ((static_cast<int64_t>(tile) * nkt) << 9);
+    const int sfa_off = (ri_a << 4) + (rs << 2) + ((t & 1) << 1);
+    const int sfb_off = (ri_b << 4) + (rs << 2) + ((t & 1) << 1);
+
+    const bool vx0 = g < M;
+    const bool vx1 = (NT > 1) && (g + 8 < M);
+    const scalar_t* x0_p = X + static_cast<int64_t>(g) * K + (t << 5);
+    const scalar_t* x1_p = X + static_cast<int64_t>(g + 8) * K + (t << 5);
+
+    float c[NT][4];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) c[n][i] = 0.0f;
+    }
+
+    struct WChunk { uint4 a, b; uint16_t sa, sb; };
+    auto load_w = [&](int chx) -> WChunk {
+        WChunk r;
+        r.a = va ? ldg_stream_u4(wa_p + (chx << 6)) : make_uint4(0u, 0u, 0u, 0u);
+        r.b = vb ? ldg_stream_u4(wb_p + (chx << 6)) : make_uint4(0u, 0u, 0u, 0u);
+        const int kt = (chx << 1) + (t >> 1);
+        r.sa = va ? ldg_stream_u16(sf_tile + (static_cast<int64_t>(kt) << 9) + sfa_off) : 0;
+        r.sb = vb ? ldg_stream_u16(sf_tile + (static_cast<int64_t>(kt) << 9) + sfb_off) : 0;
+        return r;
+    };
+    auto u4_word = [](const uint4& v, int i) -> uint32_t { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; };
+
+    // 一块 128 列:读 x(8 个 warp 读同一段,L1 命中)、解码 FP4 权重、8 步 mma
+    auto process = [&](const WChunk& w, int ch) {
+        const __half2_raw sa_hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w.sa), __NV_E4M3);
+        const __half2_raw sb_hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w.sb), __NV_E4M3);
+        const __half2 sa = *reinterpret_cast<const __half2*>(&sa_hr);
+        const __half2 sb = *reinterpret_cast<const __half2*>(&sb_hr);
+        const __half2 sa0 = __low2half2(sa), sa1 = __high2half2(sa);
+        const __half2 sb0 = __low2half2(sb), sb1 = __high2half2(sb);
+        uint4 xr0[4], xr1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            xr0[i] = vx0 ? __ldg(reinterpret_cast<const uint4*>(x0_p + (ch << 7)) + i) : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (NT > 1) {
+                xr1[i] = vx1 ? __ldg(reinterpret_cast<const uint4*>(x1_p + (ch << 7)) + i) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        const uint32_t* x0_w = reinterpret_cast<const uint32_t*>(xr0);
+        const uint32_t* x1_w = reinterpret_cast<const uint32_t*>(xr1);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const __half2 s_a = (j < 4) ? sa0 : sa1;
+            const __half2 s_b = (j < 4) ? sb0 : sb1;
+            const uint32_t wa16 = u4_word(w.a, j >> 1) >> ((j & 1) << 4);
+            const uint32_t wb16 = u4_word(w.b, j >> 1) >> ((j & 1) << 4);
+            const uint32_t a0 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wa16, s_a));
+            const uint32_t a2 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wa16 >> 8, s_a));
+            const uint32_t a1 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wb16, s_b));
+            const uint32_t a3 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wb16 >> 8, s_b));
+            mma_16816<scalar_t>(c[0], a0, a1, a2, a3, x0_w[2 * j], x0_w[2 * j + 1]);
+            if constexpr (NT > 1) mma_16816<scalar_t>(c[1], a0, a1, a2, a3, x1_w[2 * j], x1_w[2 * j + 1]);
+        }
+    };
+
+    // 深度 P 的寄存器环形缓冲:前 P 块的读在 griddepcontrol.wait 之前就发出去;
+    // buf[p] 的下标在展开后是常数,留在寄存器里(tests/test_ir.py 检查无栈帧)
+    const WChunk zero_w = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), 0, 0};
+    WChunk buf[P];
+    #pragma unroll
+    for (int p = 0; p < P; ++p) buf[p] = (ch0 + p < ch1) ? load_w(ch0 + p) : zero_w;
+    pdl_wait();
+
+    for (int base = ch0; base < ch1; base += P) {
+        #pragma unroll
+        for (int p = 0; p < P; ++p) {
+            const int ch = base + p;
+            if (ch < ch1) {
+                process(buf[p], ch);
+                if (ch + P < ch1) buf[p] = load_w(ch + P);
+            }
+        }
+    }
+
+    // D 片段:c[n][0/1] = (行 row_a, token n*8+2t / +1),c[n][2/3] = (行 row_b, 同上);每个 warp 的行互不重叠,不用跨 warp 归约
+    const float wscale = __ldg(WSCALE);
+    if (S == 1) {
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = (i < 2) ? row_a : row_b;
+                const int m = n * 8 + 2 * t + (i & 1);
+                if (m < M && row < N) {
+                    float v = c[n][i] * wscale;
+                    if (BIAS != nullptr) v += to_f32<scalar_t>(BIAS[row]);
+                    OUT[static_cast<int64_t>(m) * N + row] = from_f32<scalar_t>(v);
+                }
+            }
+        }
+        return;
+    }
+
+    const int64_t split_stride = static_cast<int64_t>(gridDim.x) * 128 * 16;
+    float* ws = WS + split * split_stride;
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int m = n * 8 + 2 * t;
+        *reinterpret_cast<float2*>(ws + static_cast<int64_t>(row_a) * 16 + m) = make_float2(c[n][0], c[n][1]);
+        *reinterpret_cast<float2*>(ws + static_cast<int64_t>(row_b) * 16 + m) = make_float2(c[n][2], c[n][3]);
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ int s_last;
+    if (threadIdx.x == 0) s_last = (atomicAdd(CNT + tile, 1) == S - 1);
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    // 最后到达的 CTA:先把 S 段部分和全部读进寄存器(__ldcg 绕过 L1,读到别的 SM 写的值),
+    // 再按 s = 0..S-1 的固定顺序相加 —— 读不串成一条 L2 延迟链,结果仍然确定
+    for (int idx = threadIdx.x; idx < 128 * 16; idx += 256) {
+        const int m = idx & 15;
+        const int row = tile * 128 + (idx >> 4);
+        if (m >= M || row >= N) continue;
+        float part[RS_MAX_SPLITS];
+        #pragma unroll
+        for (int s = 0; s < RS_MAX_SPLITS; ++s) {
+            part[s] = (s < S) ? __ldcg(WS + s * split_stride + static_cast<int64_t>(row) * 16 + m) : 0.0f;
+        }
+        float v = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < RS_MAX_SPLITS; ++s) v += part[s];
+        v *= wscale;
+        if (BIAS != nullptr) v += to_f32<scalar_t>(BIAS[row]);
+        OUT[static_cast<int64_t>(m) * N + row] = from_f32<scalar_t>(v);
+    }
+    if (threadIdx.x == 0) CNT[tile] = 0;
+}
+
 // 9) rtr3 小 batch GEMM(M <= 16)走 mma.sync 张量核
 //
 // CUDA 核 GEMV 每多一个 token 就多一倍 FMA、每行都重读一遍 x,M=8 时只剩 M=1 的 1/3 吞吐。
@@ -2116,7 +2306,157 @@ void nvfp4_mma_forward(
 #undef LAMQ_NVFP4_MMA
 }
 
+// ---- nvfp4_mma_rs 的切段数与工作区 ----
+// 工作区 / 计数器每个设备一份,用 cudaMalloc 直接分配(不走 torch 的缓存分配器),只增不减;
+// 只在非 CUDA Graph 捕获状态下分配(插件在加载权重时按层调用 nvfp4_rs_reserve 预留),
+// 捕获中如果没预留够,就退回 S = 1(不切 K,不需要工作区)—— 慢一点,但总是正确。
+struct RsWorkspace {
+    float* ws = nullptr;
+    size_t ws_floats = 0;
+    int* cnt = nullptr;
+    int cnt_n = 0;
+};
+static RsWorkspace g_rs[64];
+
+// 每个 warp 的权重预取深度 P(1 / 2),环境变量 LAMQ_RS_DEPTH,默认 2;set_rs_depth() 可在运行时切换(基准扫描用)。
+// 5090 上 M=16 的 28 层合计:P=1 3.52 ms、P=2 3.42 ms、P=4 3.50 ms;P=4 在 Thor 的编译里还多出 8 B 栈帧,所以不提供。
+static int g_rs_depth = -1;
+static inline int rs_depth() {
+    if (g_rs_depth < 0) {
+        const char* e = std::getenv("LAMQ_RS_DEPTH");
+        g_rs_depth = (e != nullptr && e[0] != '\0') ? std::atoi(e) : 2;
+    }
+    return g_rs_depth >= 2 ? 2 : 1;
+}
+void set_rs_depth(int64_t depth) { g_rs_depth = static_cast<int>(depth); }
+
+static int rs_auto_splits(int dev, int N, int K) {
+    static int env_s = -2;
+    if (env_s == -2) {
+        const char* e = std::getenv("LAMQ_RS_SPLITS");
+        env_s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : -1;
+    }
+    const int tiles = (N + 127) / 128;
+    const int nchunk = K / 128;
+    int S;
+    if (env_s > 0) {
+        S = env_s;
+    } else {
+        // tile 数已经不少于 SM 数时不切 K(5090 上 gate_up:S=1 64 µs,S=2 75 µs —— 切 K 的部分和读写不划算);
+        // 否则目标 ~2 个 CTA / SM,每段至少 4 个 128 列的块(更短的话爬坡和归约开销盖过收益)。
+        // 5090 实测(P=2,M=16):qkv 自动 S=7 12.1 µs(最好),o S=7 11.6 µs(最好 S=12 也是 11.6),down S=13 35.7 µs(最好 S=12 34.1)
+        const int sms = get_sm_count(dev);
+        if (tiles >= sms) {
+            S = 1;
+        } else {
+            S = (2 * sms + tiles - 1) / tiles;
+            S = std::min(S, std::max(1, nchunk / 4));
+        }
+    }
+    return std::max(1, std::min(std::min(S, nchunk), RS_MAX_SPLITS));
+}
+
+static size_t rs_ws_floats(int N, int S) {
+    return S > 1 ? static_cast<size_t>(S) * ((N + 127) / 128) * 128 * 16 : 0;
+}
+
+static bool rs_reserve_impl(int dev, size_t floats, int tiles) {
+    RsWorkspace& w = g_rs[dev];
+    if (floats <= w.ws_floats && tiles <= w.cnt_n) return true;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    C10_CUDA_CHECK(cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(dev), &st));
+    if (st != cudaStreamCaptureStatusNone) return false;
+    c10::cuda::CUDAGuard guard(dev);
+    C10_CUDA_CHECK(cudaDeviceSynchronize());  // 旧缓冲可能还被在途的 kernel 用着
+    if (floats > w.ws_floats) {
+        if (w.ws != nullptr) C10_CUDA_CHECK(cudaFree(w.ws));
+        C10_CUDA_CHECK(cudaMalloc(&w.ws, floats * sizeof(float)));
+        w.ws_floats = floats;
+    }
+    if (tiles > w.cnt_n) {
+        if (w.cnt != nullptr) C10_CUDA_CHECK(cudaFree(w.cnt));
+        C10_CUDA_CHECK(cudaMalloc(&w.cnt, tiles * sizeof(int)));
+        C10_CUDA_CHECK(cudaMemset(w.cnt, 0, tiles * sizeof(int)));
+        w.cnt_n = tiles;
+    }
+    return true;
+}
+
+int64_t nvfp4_rs_splits(int64_t device, int64_t N, int64_t K) {
+    return rs_auto_splits(static_cast<int>(device), static_cast<int>(N), static_cast<int>(K));
+}
+
+// 加载时按层调用:按本层的 N/K 和切段启发式预留工作区(M ≤ 16 共用同一个上限)
+void nvfp4_rs_reserve(int64_t device, int64_t N, int64_t K) {
+    const int dev = static_cast<int>(device);
+    const int S = rs_auto_splits(dev, static_cast<int>(N), static_cast<int>(K));
+    rs_reserve_impl(dev, rs_ws_floats(static_cast<int>(N), S), static_cast<int>((N + 127) / 128));
+}
+
+void nvfp4_mma_rs_forward(
+    torch::Tensor x, torch::Tensor qweight, torch::Tensor scales_swz, torch::Tensor w_inv_gs, torch::Tensor out,
+    c10::optional<torch::Tensor> bias, int64_t splits
+) {
+    TORCH_CHECK(x.is_cuda() && qweight.is_cuda() && scales_swz.is_cuda() && w_inv_gs.is_cuda() && out.is_cuda(), "CUDA required");
+    TORCH_CHECK(x.is_contiguous() && qweight.is_contiguous() && scales_swz.is_contiguous() && out.is_contiguous(), "Contiguous required");
+    const int M = static_cast<int>(x.size(0));
+    const int K = static_cast<int>(x.size(1));
+    const int N = static_cast<int>(qweight.size(0));
+    TORCH_CHECK(M <= 16, "nvfp4_mma_rs handles M <= 16");
+    TORCH_CHECK(K % 128 == 0 && qweight.size(1) == K / 2 && qweight.element_size() == 1, "qweight uint8 [N, K/2], K%128==0");
+    const int64_t N_pad = (static_cast<int64_t>(N) + 127) / 128 * 128;
+    TORCH_CHECK(scales_swz.numel() == N_pad * (K / 16) && scales_swz.element_size() == 1, "scales must be swizzled [N_pad, K/16]");
+    TORCH_CHECK(w_inv_gs.scalar_type() == torch::kFloat32, "w_inv_gs float32");
+    TORCH_CHECK(out.size(0) == M && out.size(1) == N && out.scalar_type() == x.scalar_type(), "out [M, N]");
+    if (M == 0 || N == 0) return;
+    const bool has_bias = bias.has_value() && bias->defined() && bias->numel() > 0;
+    if (has_bias) {
+        TORCH_CHECK(bias->is_cuda() && bias->is_contiguous() && bias->numel() == N && bias->scalar_type() == x.scalar_type(),
+                    "bias must be a contiguous [N] tensor of the activation dtype");
+    }
+    const int dev = x.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    const int tiles = static_cast<int>(N_pad / 128);
+    const int nchunk = K / 128;
+    int S = splits > 0 ? static_cast<int>(splits) : rs_auto_splits(dev, N, K);
+    S = std::max(1, std::min(std::min(S, nchunk), RS_MAX_SPLITS));
+    if (S > 1 && !rs_reserve_impl(dev, rs_ws_floats(N, S), tiles)) S = 1;
+    float* ws = S > 1 ? g_rs[dev].ws : nullptr;
+    int* cnt = S > 1 ? g_rs[dev].cnt : nullptr;
+    const bool pdl = use_pdl(dev);
+    const int depth = rs_depth();
+    const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(S));
+    const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(qweight.data_ptr());
+    const uint8_t* sf_ptr = reinterpret_cast<const uint8_t*>(scales_swz.data_ptr());
+    const float* ws_ptr = w_inv_gs.data_ptr<float>();
+#define LAMQ_RS_LAUNCH(T, NT_, P_) \
+    launch_k(nvfp4_mma_rs_kernel<T, NT_, P_>, grid, dim3(256), 0, stream, pdl, xp, w_ptr, sf_ptr, ws_ptr, bp, op, ws, cnt, M, N, K)
+#define LAMQ_NVFP4_RS(T)                                                                                      \
+    {                                                                                                         \
+        auto xp = reinterpret_cast<const T*>(x.data_ptr());                                                   \
+        auto op = reinterpret_cast<T*>(out.data_ptr());                                                       \
+        auto bp = has_bias ? reinterpret_cast<const T*>(bias->data_ptr()) : static_cast<const T*>(nullptr);   \
+        if (M <= 8) {                                                                                         \
+            if (depth == 2) LAMQ_RS_LAUNCH(T, 1, 2); else LAMQ_RS_LAUNCH(T, 1, 1);                            \
+        } else {                                                                                              \
+            if (depth == 2) LAMQ_RS_LAUNCH(T, 2, 2); else LAMQ_RS_LAUNCH(T, 2, 1);                            \
+        }                                                                                                     \
+    }
+    if (x.scalar_type() == torch::kBFloat16) LAMQ_NVFP4_RS(__nv_bfloat16)
+    else if (x.scalar_type() == torch::kFloat16) LAMQ_NVFP4_RS(__half)
+    else TORCH_CHECK(false, "nvfp4_mma_rs only supports bfloat16/float16");
+#undef LAMQ_NVFP4_RS
+#undef LAMQ_RS_LAUNCH
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("nvfp4_mma_rs_forward", &nvfp4_mma_rs_forward,
+          "NVFP4 W4A16 small-M GEMM, row-split CTA (128 rows) + split-K across CTAs (M <= 16)",
+          py::arg("x"), py::arg("qweight"), py::arg("scales_swz"), py::arg("w_inv_gs"), py::arg("out"),
+          py::arg("bias") = py::none(), py::arg("splits") = -1);
+    m.def("nvfp4_rs_reserve", &nvfp4_rs_reserve, "reserve nvfp4_mma_rs workspace for a layer (call outside graph capture)");
+    m.def("nvfp4_rs_splits", &nvfp4_rs_splits, "auto split-K count the rs kernel would use for (device, N, K)");
+    m.def("set_rs_depth", &set_rs_depth, "set_rs_depth(1|2): per-warp weight prefetch depth of nvfp4_mma_rs; -1 = re-read env");
     m.def("nvfp4_mma_forward", &nvfp4_mma_forward, "NVFP4 W4A16 small-M GEMM via mma.sync (M <= 16), optional fused bias",
           py::arg("x"), py::arg("qweight"), py::arg("scales_swz"), py::arg("w_inv_gs"), py::arg("out"),
           py::arg("bias") = py::none());

@@ -1,0 +1,88 @@
+=== 1. nvfp4_gemv (W4A16) vs fp32 dequant reference ===
+[PASS] gemv bfloat16 N=3584 K=3584 M∈1..16 (ri∈auto/2/4/8) worst rel_err=1.69e-03
+[PASS] mma  bfloat16 N=3584 K=3584 M∈1..16 worst rel_err=1.69e-03
+[PASS] mma_rs bfloat16 N=3584 K=3584 M∈1..16 (P∈1/2 × splits∈1/3/auto) worst rel_err=1.69e-03
+[PASS] gemv bfloat16 N=1040 K=1024 M∈1..16 (ri∈auto/2/4/8) worst rel_err=1.73e-03
+[PASS] mma  bfloat16 N=1040 K=1024 M∈1..16 worst rel_err=1.73e-03
+[PASS] mma_rs bfloat16 N=1040 K=1024 M∈1..16 (P∈1/2 × splits∈1/3/auto) worst rel_err=1.73e-03
+[PASS] gemv bfloat16 N=4608 K=18944 M∈1..16 (ri∈auto/2/4/8) worst rel_err=1.67e-03
+[PASS] mma  bfloat16 N=4608 K=18944 M∈1..16 worst rel_err=1.67e-03
+[PASS] mma_rs bfloat16 N=4608 K=18944 M∈1..16 (P∈1/2 × splits∈1/3/auto) worst rel_err=1.67e-03
+[PASS] gemv bfloat16 N=256 K=192 M∈1..16 (ri∈auto/2/4/8) worst rel_err=1.77e-03
+[PASS] gemv float16 N=3584 K=3584 M∈1..16 (ri∈auto/2/4/8) worst rel_err=2.09e-04
+[PASS] mma  float16 N=3584 K=3584 M∈1..16 worst rel_err=2.09e-04
+[PASS] mma_rs float16 N=3584 K=3584 M∈1..16 (P∈1/2 × splits∈1/3/auto) worst rel_err=2.09e-04
+[PASS] gemv float16 N=1040 K=1024 M∈1..16 (ri∈auto/2/4/8) worst rel_err=2.07e-04
+[PASS] mma  float16 N=1040 K=1024 M∈1..16 worst rel_err=2.07e-04
+[PASS] mma_rs float16 N=1040 K=1024 M∈1..16 (P∈1/2 × splits∈1/3/auto) worst rel_err=2.07e-04
+[PASS] gemv float16 N=4608 K=18944 M∈1..16 (ri∈auto/2/4/8) worst rel_err=2.09e-04
+[PASS] mma  float16 N=4608 K=18944 M∈1..16 worst rel_err=2.09e-04
+[PASS] mma_rs float16 N=4608 K=18944 M∈1..16 (P∈1/2 × splits∈1/3/auto) worst rel_err=2.10e-04
+[PASS] gemv float16 N=256 K=192 M∈1..16 (ri∈auto/2/4/8) worst rel_err=2.09e-04
+
+=== 2. nvfp4_linear 两条分支 vs fp32 参考 ===
+[PASS] nvfp4_linear N=4608 K=3584 M=1 [mma] rel_err=1.66e-03
+[PASS] nvfp4_linear+bias N=4608 K=3584 M=1 [mma] rel_err=1.64e-03
+[PASS] nvfp4_linear N=4608 K=3584 M=8 [mma] rel_err=1.66e-03
+[PASS] nvfp4_linear+bias N=4608 K=3584 M=8 [mma] rel_err=1.66e-03
+[PASS] nvfp4_linear N=4608 K=3584 M=9 [cutlass] rel_err=9.49e-02
+[PASS] nvfp4_linear+bias N=4608 K=3584 M=9 [cutlass] rel_err=6.71e-02
+[PASS] nvfp4_linear N=4608 K=3584 M=64 [cutlass] rel_err=9.51e-02
+[PASS] nvfp4_linear+bias N=4608 K=3584 M=64 [cutlass] rel_err=6.72e-02
+[PASS] nvfp4_linear N=3584 K=18944 M=1 [mma] rel_err=1.66e-03
+[PASS] nvfp4_linear+bias N=3584 K=18944 M=1 [mma] rel_err=1.61e-03
+[PASS] nvfp4_linear N=3584 K=18944 M=8 [mma] rel_err=1.65e-03
+[PASS] nvfp4_linear+bias N=3584 K=18944 M=8 [mma] rel_err=1.66e-03
+[PASS] nvfp4_linear N=3584 K=18944 M=9 [cutlass] rel_err=9.52e-02
+[PASS] nvfp4_linear+bias N=3584 K=18944 M=9 [cutlass] rel_err=6.74e-02
+[PASS] nvfp4_linear N=3584 K=18944 M=64 [cutlass] rel_err=9.53e-02
+[PASS] nvfp4_linear+bias N=3584 K=18944 M=64 [cutlass] rel_err=6.77e-02
+
+=== 3. rht128_nvfp4_quant vs rht128 + vLLM scaled_fp4_quant ===
+[PASS] fused quant M=1 K=3584 sf exact=99.55% ≤1ulp=100.00% pad_zero=True quant_err fused/ref=0.0963/0.0961
+[PASS] fused quant M=7 K=3584 sf exact=98.21% ≤1ulp=100.00% pad_zero=True quant_err fused/ref=0.0951/0.0951
+[PASS] fused quant M=130 K=4096 sf exact=98.48% ≤1ulp=100.00% pad_zero=True quant_err fused/ref=0.0952/0.0951
+[PASS] fused quant M=16 K=18944 sf exact=98.37% ≤1ulp=100.00% pad_zero=True quant_err fused/ref=0.0947/0.0947
+
+=== 4. rtr3_gemv vs rtr3_dequant + mm ===
+[PASS] rtr3_gemv N=4608 K=3584 (M∈1..16) worst rel_err=2.40e-03
+[PASS] rtr3_gemv_pair N=4608 K=3584 (M∈1..16) worst rel_err=2.40e-03
+[PASS] rtr3_mma N=4608 K=3584 (M∈1..16, float LUT) worst rel_err=2.96e-03
+[PASS] rtr3_mma N=4608 K=3584 (M∈1..16, pair LUT) worst rel_err=2.96e-03
+[PASS] rtr3_gemv N=3584 K=18944 (M∈1..16) worst rel_err=2.36e-03
+[PASS] rtr3_gemv_pair N=3584 K=18944 (M∈1..16) worst rel_err=2.36e-03
+[PASS] rtr3_mma N=3584 K=18944 (M∈1..16, float LUT) worst rel_err=2.93e-03
+[PASS] rtr3_mma N=3584 K=18944 (M∈1..16, pair LUT) worst rel_err=2.93e-03
+[PASS] rtr3_gemv N=2048 K=1664 (M∈1..16) worst rel_err=2.38e-03
+[PASS] rtr3_gemv_pair N=2048 K=1664 (M∈1..16) worst rel_err=2.38e-03
+[PASS] rtr3_linear 分发 (M∈1..64, pair=True) worst rel_err=3.02e-03
+
+=== 5. nvfp4_ldlq_block128 (打包用) ===
+[PASS] LDLQ(H=I) == RTN 逐元素相同 99.90%(差异来自 W 先取整到 bf16 / scale 的 1 ULP)
+[PASS] LDLQ 代理损失 < RTN tr(EHEᵀ): LDLQ 1.0697e+01 vs RTN 1.3102e+01 (0.82×)
+
+=== 6. dsl/w8a16(Triton,lm_head 用)vs int8 反量化 fp32 参考 ===
+[PASS] w8a16 bfloat16 N=1000 K=1000 M∈1..300 量化误差≤半步=True worst rel_err=1.69e-03
+[PASS] w8a16 bfloat16 N=4100 K=3584 M∈1..300 量化误差≤半步=True worst rel_err=1.68e-03
+[PASS] w8a16 float16 N=1000 K=1000 M∈1..300 量化误差≤半步=True worst rel_err=2.09e-04
+[PASS] w8a16 float16 N=4100 K=3584 M∈1..300 量化误差≤半步=True worst rel_err=2.10e-04
+
+=== 7. dsl/w4a16(int4 g128,组内低/高半字节布局)vs int4 反量化 fp32 参考;RHT 版整体对拍 ===
+[PASS] w4a16 bfloat16 N=1000 K=1024 M∈1..300 量化误差≤半步=True worst rel_err=1.71e-03
+[PASS] w4a16 bfloat16 N=4100 K=3584 M∈1..300 量化误差≤半步=True worst rel_err=1.66e-03
+[PASS] w4a16 float16 N=1000 K=1024 M∈1..300 量化误差≤半步=True worst rel_err=2.22e-04
+[PASS] w4a16 float16 N=4100 K=3584 M∈1..300 量化误差≤半步=True worst rel_err=2.27e-04
+[PASS] int4r lm_head(rht128 + w4a16) 对旋转参考 1.67e-03,对 bf16 原权重 1.15e-01(int4 量化本身)
+[PASS] nvfp4 lm_head(rht128 + nvfp4_mma,M∈1/8/20) 对旋转参考 1.66e-03,对 bf16 原权重 9.70e-02(NVFP4 量化本身)
+
+=== 8. PDL 与权重预取:4 种启动选项 × eager / CUDA Graph,结果必须与基线逐位相同 ===
+[PASS] nvfp4 链式 4 层 M=1:PDL/预取 × eager/graph 与基线逐位相同 
+[PASS] nvfp4 链式 4 层 M=4:PDL/预取 × eager/graph 与基线逐位相同 
+[PASS] nvfp4 链式 4 层 M=8:PDL/预取 × eager/graph 与基线逐位相同 
+[PASS] nvfp4 链式 4 层 M=12:PDL/预取 × eager/graph 与基线逐位相同 
+[PASS] nvfp4 链式 4 层 M=16:PDL/预取 × eager/graph 与基线逐位相同 
+[PASS] rtr3 链式 4 层 M=1:PDL/预取 × eager/graph 与基线逐位相同 
+[PASS] rtr3 链式 4 层 M=8:PDL/预取 × eager/graph 与基线逐位相同 
+[PASS] rtr3 链式 4 层 M=16:PDL/预取 × eager/graph 与基线逐位相同 
+
+ALL PASSED

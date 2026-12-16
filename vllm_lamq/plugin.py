@@ -320,6 +320,10 @@ def _get_lamq_linear_methods():
             layer.alpha = torch.nn.Parameter(alpha, requires_grad=False)
             # decode 的 W4A16 mma 只需要权重这一侧的全局 scale
             layer.w_inv_gs = torch.nn.Parameter((1.0 / b_gs).contiguous(), requires_grad=False)
+            # M = 9..16 的行切分 kernel(只在 5090 这类 SM 多的卡上用)要一块切 K 的工作区;
+            # CUDA Graph 捕获期间不能分配,所以加载时就按本层预留
+            if vllm_lamq.ops._use_nvfp4_rs(layer.qweight.device):
+                vllm_lamq.ops.nvfp4_rs_reserve(layer.qweight.device, N, K)
 
         def apply(
             self,

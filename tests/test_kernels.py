@@ -64,7 +64,7 @@ for dtype in (torch.bfloat16, torch.float16):
         inv = (1.0 / b_gs).contiguous()
         # 输出取整到 bf16 的相对误差约 2^-9;fp32 累加顺序差异远小于此
         tol = 6e-3 if dtype == torch.bfloat16 else 1.5e-3
-        worst_g = worst_m = 0.0
+        worst_g = worst_m = worst_rs = 0.0
         for M in (1, 2, 3, 4, 5, 8, 9, 11, 16):
             x = torch.randn((M, K), device=dev, dtype=dtype)
             ref = x.float() @ w_deq.t()
@@ -78,10 +78,20 @@ for dtype in (torch.bfloat16, torch.float16):
                 torch.ops.lamq.nvfp4_mma(x, q, sf, inv, out)
                 e = rel_err(out, ref) if torch.isfinite(out).all() else float("inf")
                 worst_m = max(worst_m, e)
+                # 行切分版:预取深度 1/2 × 不切 K / 切 3 段 / 自动段数(切 K 时走工作区 + 最后一个 CTA 归约)
+                for depth in (1, 2):
+                    vllm_lamq._C.set_rs_depth(depth)
+                    for splits in (1, 3, -1):
+                        out = torch.full((M, N), float("nan"), device=dev, dtype=dtype)
+                        torch.ops.lamq.nvfp4_mma_rs(x, q, sf, inv, out, None, splits)
+                        e = rel_err(out, ref) if torch.isfinite(out).all() else float("inf")
+                        worst_rs = max(worst_rs, e)
+                vllm_lamq._C.set_rs_depth(-1)
         name = f"{str(dtype)[6:]} N={N} K={K} M∈1..16"
         check(f"gemv {name} (ri∈auto/2/4/8)", worst_g < tol, f"worst rel_err={worst_g:.2e}")
         if K % 128 == 0:
             check(f"mma  {name}", worst_m < tol, f"worst rel_err={worst_m:.2e}")
+            check(f"mma_rs {name} (P∈1/2 × splits∈1/3/auto)", worst_rs < tol, f"worst rel_err={worst_rs:.2e}")
 
 # ---------------------------------------------------------------- 2. nvfp4_linear
 print("\n=== 2. nvfp4_linear 两条分支 vs fp32 参考 ===")
@@ -331,7 +341,8 @@ def chain_rtr3(x):
     return x
 
 
-for name, fn, Ms in (("nvfp4", chain_nvfp4, (1, 4, 8)), ("rtr3", chain_rtr3, (1, 8, 16))):
+# nvfp4 的 M=12 / 16 走行切分版(切 K + 最后一个 CTA 归约):graph 回放 5 次都逐位相同,也说明计数器每次都被清零了
+for name, fn, Ms in (("nvfp4", chain_nvfp4, (1, 4, 8, 12, 16)), ("rtr3", chain_rtr3, (1, 8, 16))):
     for M in Ms:
         x0 = torch.randn((M, K), device=dev, dtype=torch.bfloat16)
         vllm_lamq._C.set_launch_options(0, 0)

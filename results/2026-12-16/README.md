@@ -23,3 +23,17 @@
 | | `e2e_nvfp4_{off,on}_*`、`e2e_rtr3_*` | 第三轮的 PDL+预取(强制开)对照;**5090 上预取是负收益,所以最终默认在 5090 上不开** |
 
 `python benchmarks/e2e_table.py --avg a.json,b.json c.json,d.json` 可以把 ABBA 的两次平均后对比。
+
+## `rs/`:修复 5090 上 batch 9–16 的断崖(`nvfp4_mma_rs`,README §5.8)
+
+| 文件 | 内容 |
+|---|---|
+| `rs/5090/bench_rs_5090.txt` | 第一版(无深度预取)对比:原 kernel / 新 kernel × 切 K 段数 / cutlass,M = 1..16 |
+| `rs/5090/bench_rs2_5090.txt` | 预取深度 1/2/4 × 切 K 段数扫描(深度基本没用;P=2 最好) |
+| `rs/5090/bench_rs3_5090.txt` | 最终默认(P=2、新切段规则)复核,M = 12/16 |
+| `rs/5090/roofline_rs0_5090.txt` / `roofline_rs1_5090.txt` | 真实分发(含 rht128)的 28 层线性层:修复前 / 后 |
+| `rs/5090/e2e_rs{0,1}_{a,b}_5090.json` | 端到端 ABBA,batch 4/8/12/16/24/32 |
+| `rs/5090/test_*3_5090.txt` | 最终版的数值测试(66 项)与 IR 测试 |
+| `rs/thor/bench_rs*_thor.txt` | Thor 上新 kernel 在所有 M 都不如 cutlass(28 层 18.3 vs 15.7 ms);P=4 的一个实例化有 8 B 栈帧 |
+| `rs/thor/roofline_rs1_thor.txt` | 第一版把 Thor 的拐点也改成 16 时的退步(M=12/16 线性层 18.4/19.4 ms)—— 所以 Thor 不用它 |
+| `rs/thor/roofline_final_thor.txt` | 最终版 Thor 分发不变(M ≤ 8 `nvfp4_mma`,否则 cutlass),M=16 线性层 15.4 ms(92%) |

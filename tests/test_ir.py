@@ -71,7 +71,8 @@ so = vllm_lamq._C.__file__
 cuobj = shutil.which("cuobjdump") or os.path.join(os.environ.get("CUDA_HOME", "/usr/local/cuda"), "bin", "cuobjdump")
 res = subprocess.run([cuobj, "--dump-resource-usage", so], capture_output=True, text=True).stdout
 funcs = re.findall(r"Function (\S+):\s*\n\s*REG:(\d+) STACK:(\d+) SHARED:(\d+) LOCAL:(\d+)", res)
-for pat, strict in (("nvfp4_mma_kernel", True), ("rht128_warp_kernel", True), ("rtr3_mma_kernel", False)):
+for pat, strict in (("nvfp4_mma_kernel", True), ("nvfp4_mma_rs_kernel", True), ("rht128_warp_kernel", True),
+                    ("rtr3_mma_kernel", False)):
     # 热路径(nvfp4_mma / rht128)要求连栈帧都没有;rtr3_mma 有个实例化带 8 字节栈帧(不是溢出),只要求 LOCAL=0
     hit = [(f, int(r), int(st), int(lc)) for f, r, st, sh, lc in funcs if pat in f]
     bad = [f for f, _, st, lc in hit if lc > 0 or (strict and st > 0)]
