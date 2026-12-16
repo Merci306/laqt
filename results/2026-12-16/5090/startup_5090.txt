@@ -1,0 +1,19 @@
+(MainProcess pid=1225905) INFO 12-16 09:10:33 [core.py:153] Initializing a V1 LLM engine (v0.34.0) with config: model='/home/net/laqt/qwen25-7b-nvfp4-ldlq', speculative_config=None, tokenizer='/home/net/laqt/qwen25-7b-nvfp4-ldlq', skip_tokenizer_init=False, to
+(MainProcess pid=1225905) WARNING 12-16 09:10:34 [flashinfer.py:151] FlashInfer's precompiled kernels are missing or do not match flashinfer-python 0.7.3 (flashinfer-cubin not installed, flashinfer-jit-cache not installed). FlashInfer then downloads and compil
+(MainProcess pid=1225905) INFO 12-16 09:10:36 [default_loader.py:543] Loading weights took 0.80 seconds
+(MainProcess pid=1225905) INFO 12-16 09:11:26 [model_runner.py:441] Model loading took 5.03 GiB memory and 51.222995 seconds
+(MainProcess pid=1225905) INFO 12-16 09:11:26 [utils.py:419] Using LBNHC KV cache layout.
+(MainProcess pid=1225905) INFO 12-16 09:11:26 [caching.py:368] reconstructed serializable fn from standalone compile artifacts. num_artifacts=3 num_submods=29
+(MainProcess pid=1225905) WARNING 12-16 09:11:26 [decorators.py:340] [backbone] Compiling model again due to a load failure from /home/net/.cache/vllm/torch_compile_cache/torch_aot_compile/8eec7c9b37ce63e58fe53aa89b160bedcc6d5ffab1b3cd84f8146d30de0a95cd/rank_0
+(MainProcess pid=1225905) INFO 12-16 09:11:26 [monitor.py:40] [backbone] Starting torch.compile
+(MainProcess pid=1225905) INFO 12-16 09:11:28 [backends.py:1110] [backbone] Using cache directory: /home/net/.cache/vllm/torch_compile_cache/c76b8fbede/rank_0_0/backbone for vLLM's torch.compile
+(MainProcess pid=1225905) INFO 12-16 09:11:29 [backends.py:421] [backbone] Compiling a graph for compile range (1, 8192) takes 0.16 s
+(MainProcess pid=1225905) INFO 12-16 09:11:31 [decorators.py:752] [backbone] saved AOT compiled function to /home/net/.cache/vllm/torch_compile_cache/torch_aot_compile/8eec7c9b37ce63e58fe53aa89b160bedcc6d5ffab1b3cd84f8146d30de0a95cd/rank_0_0/model
+(MainProcess pid=1225905) INFO 12-16 09:11:31 [monitor.py:62] [backbone] torch.compile took 4.65 s in total
+(MainProcess pid=1225905) INFO 12-16 09:11:32 [gpu_worker.py:795] Available KV cache memory: 9.22 GiB
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):   6%|▌         | 3/51 [00:00<00:02, 23.93it/s]Capturing CUDA graphs (PIECEWISE):  12%|█▏        | 6/51 [00:00<00:01, 24.34it/s]Capturing CUDA 
+Capturing CUDA graphs (FULL):   0%|          | 0/35 [00:00<?, ?it/s]Capturing CUDA graphs (FULL):  17%|█▋        | 6/35 [00:00<00:00, 55.40it/s]Capturing CUDA graphs (FULL):  34%|███▍      | 12/35 [00:00<00:00, 55.90it/s]Capturing CUDA graphs (
+(MainProcess pid=1225905) INFO 12-16 09:11:37 [gpu_worker.py:1175] Free memory on device (30.48/31.35 GiB) on startup. Desired GPU memory utilization is (0.5, 15.67 GiB). Actual usage is 5.39 GiB for consumed memory (weights + non-torch), 1.06 GiB for peak act
+(MainProcess pid=1225905) INFO 12-16 09:11:37 [extensible_kv_cache.py:693] Memory after warmup: 24.53 GiB free, 0.05 GiB committed to the KV cache, 1.41 GiB kept for transient activations (1.06 GiB allocated at peak, 1.41 GiB of torch reservation growth); 2448
+(MainProcess pid=1225905) INFO 12-16 09:11:37 [kv_cache_utils.py:1168] GPU KV cache size: 156,672 tokens, Maximum concurrency for 2,048 tokens per request: 76.50x
+(MainProcess pid=1225905) INFO 12-16 09:11:37 [extensible_kv_cache.py:536] Extended KV cache to 2448 blocks (8.37 GiB).

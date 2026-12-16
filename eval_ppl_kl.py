@@ -108,8 +108,11 @@ def main():
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--max-windows", type=int, default=0, help="0 = 全部测试集")
     ap.add_argument("--nvfp4-mode", default="w4a4", choices=["w4a4", "w4a16"])
-    ap.add_argument("--lm-head", default="bf16", choices=["bf16", "int8"],
-                    help="int8 = 与插件默认一致:lm_head 加载后量化成 int8 逐行,走 Triton W8A16")
+    ap.add_argument("--lm-head", default="bf16", choices=["bf16", "int8", "int4", "int4r", "nvfp4"],
+                    help="int8 = 与插件默认一致:lm_head 加载后量化成 int8 逐行,走 Triton W8A16;"
+                         "int4 / int4r = int4 g128(r:先做 RHT),走 Triton W4A16")
+    ap.add_argument("--embed", default="bf16", choices=["bf16", "int8"],
+                    help="int8 = 与插件 LAMQ_EMBED=int8 一致:embedding 表 int8 逐行")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
     dev = torch.device("cuda:0")
@@ -148,22 +151,44 @@ def main():
     del sd
     gc.collect()
     model_q = model_q.to(dev).eval()
-    if args.lm_head == "int8":
-        from vllm_lamq.dsl.w8a16 import quantize_int8_per_row, w8a16_linear
+    if args.lm_head != "bf16":
+        from vllm_lamq.dsl import lm_head as lmh
 
-        class Int8Head(nn.Module):
+        class QHead(nn.Module):
+            """与插件同一套实现(vllm_lamq/dsl/lm_head.py)。"""
+
+            def __init__(self, w, mode):
+                super().__init__()
+                self.mode = mode
+                self.t = lmh.quantize(w, mode)
+
+            def forward(self, h):
+                shp = h.shape
+                y = lmh.apply(h.reshape(-1, shp[-1]).contiguous(), self.t, self.mode)
+                return y.reshape(*shp[:-1], -1)
+
+        model_q.lm_head = QHead(model_q.lm_head.weight.data, args.lm_head)
+        tag += f"+{args.lm_head}head"
+        torch.cuda.empty_cache()
+    if args.embed == "int8":
+        from vllm_lamq.dsl.w8a16 import quantize_int8_per_row
+
+        class Int8Embedding(nn.Module):
+            """与插件 LAMQ_EMBED=int8 同一套实现。"""
+
             def __init__(self, w):
                 super().__init__()
                 q, s = quantize_int8_per_row(w)
                 self.register_buffer("q", q)
                 self.register_buffer("s", s)
+                self.dtype = w.dtype
 
-            def forward(self, h):
-                shp = h.shape
-                return w8a16_linear(h.reshape(-1, shp[-1]).contiguous(), self.q, self.s).reshape(*shp[:-1], -1)
+            def forward(self, ids):
+                return (nn.functional.embedding(ids, self.q).float() * self.s[ids].unsqueeze(-1)).to(self.dtype)
 
-        model_q.lm_head = Int8Head(model_q.lm_head.weight.data)
-        tag += "+int8head"
+        emb = model_q.get_input_embeddings()
+        model_q.set_input_embeddings(Int8Embedding(emb.weight.data))
+        tag += "+int8embed"
         torch.cuda.empty_cache()
     print(f"{len(prefixes)} quantized linears | VRAM {torch.cuda.memory_allocated(dev) / 1e9:.2f} GB")
 

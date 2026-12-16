@@ -1,0 +1,12 @@
+{
+  "model": "/home/net/laqt/qwen25-7b-nvfp4-ldlq",
+  "rows": [
+    {
+      "M": 1,
+      "elapsed_s": 1.7288241814821959,
+      "per_stream_tps": 296.15504311204177,
+      "agg_tps": 296.15504311204177,
+      "spread": 0.0003466132878188293
+    }
+  ]
+}

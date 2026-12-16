@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from . import _tune  # 配置查 dsl/pretuned.json(benchmarks/tune_lm_head.py 生成),查不到才 autotune
+
 
 def quantize_int8_per_row(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """w: [N, K] → (int8 [N, K], fp32 scale [N]),对称、逐行。分块做,避免 1 GB 级的 fp32 临时张量。"""
@@ -71,8 +73,7 @@ def _w8a16_kernel(
     tl.store(o_ptrs, out.to(o_ptr.dtype.element_ty), mask=m_mask & (offs_n[None, :] < N))
 
 
-def _block_m(M: int) -> int:
-    return 16 if M <= 16 else 32 if M <= 32 else 64 if M <= 64 else 128
+_block_m = _tune.block_m
 
 
 @torch.library.custom_op("lamq::w8a16_linear", mutates_args=())
@@ -85,15 +86,32 @@ def w8a16_linear(x: torch.Tensor, w_q: torch.Tensor, w_scale: torch.Tensor) -> t
     if M == 0:
         return out
     bm = _block_m(M)
-    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]), triton.cdiv(M, bm))  # noqa: E731
-    _w8a16_kernel[grid](
-        x, w_q, w_scale, out, M, N, K, bm,
-        x.stride(0), w_q.stride(0), out.stride(0),
-        BLOCK_M=bm,
-    )
+    cfg = _tune.pick("w8a16", x.device, bm)
+    if cfg is None:
+        grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]), triton.cdiv(M, bm))  # noqa: E731
+        _w8a16_kernel[grid](
+            x, w_q, w_scale, out, M, N, K, bm,
+            x.stride(0), w_q.stride(0), out.stride(0),
+            BLOCK_M=bm,
+        )
+    else:
+        bn, bk, nw, ns = cfg
+        _w8a16_kernel.fn[(triton.cdiv(N, bn), triton.cdiv(M, bm))](
+            x, w_q, w_scale, out, M, N, K, bm,
+            x.stride(0), w_q.stride(0), out.stride(0),
+            BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=ns,
+        )
     return out
 
 
 @w8a16_linear.register_fake
 def _(x, w_q, w_scale) -> torch.Tensor:
     return x.new_empty((x.shape[0], w_q.shape[0]))
+
+
+def warmup(w_q: torch.Tensor, w_scale: torch.Tensor, dtype: torch.dtype) -> None:
+    """加载后把 4 个 M 桶都编译 / 调好,服务时不再 JIT。"""
+    K = w_q.shape[1]
+    for M in _tune.WARMUP_MS:
+        w8a16_linear(torch.zeros((M, K), device=w_q.device, dtype=dtype), w_q, w_scale)
+    torch.cuda.synchronize(w_q.device)

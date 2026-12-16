@@ -10,6 +10,7 @@ setup(
     name="vllm-lamq",
     version="0.2.0",
     packages=find_packages(),
+    package_data={"vllm_lamq": ["dsl/pretuned.json"]},  # Triton kernel 的按设备调参库
     ext_modules=[
         CUDAExtension(
             name="vllm_lamq._C",

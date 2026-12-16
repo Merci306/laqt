@@ -1,0 +1,8 @@
+W1216 09:22:54.301000 1227913 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1216 09:22:54.301000 1227913 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1216 09:22:54.302000 1227913 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+=== NVIDIA GeForce RTX 5090 | nvfp4 | 112 对 rht128→mma,权重 3.67 GB | 读带宽上限 1691 GB/s → 字节下限 2.17 ms/步 ===
+  M | pdl=0 pf=0 | pdl=0 pf=1 | pdl=1 pf=0 | pdl=1 pf=1 | 最好 vs 原来
+  1 |  2.555 ms  85% |  2.605 ms  83% |  2.526 ms  86% |  2.545 ms  85% | 1.011× (省    29 us/步)
+  4 |  2.623 ms  83% |  2.675 ms  81% |  2.588 ms  84% |  2.624 ms  83% | 1.013× (省    35 us/步)
+  8 |  2.794 ms  78% |  2.861 ms  76% |  2.749 ms  79% |  2.800 ms  78% | 1.016× (省    45 us/步)

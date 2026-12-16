@@ -1,0 +1,12 @@
+=== NVIDIA Thor sm_110 ===
+[PASS] w8a16 BLOCK_M=16 → mma.sync + cp.async,无溢出 
+[PASS] w8a16 BLOCK_M=16 TTGIR → nvidia_mma v2 布局 
+[PASS] w8a16 BLOCK_M=128 → tcgen05.mma(第五代张量核) 
+[PASS] w4a16 BLOCK_M=16 → mma.sync + cp.async,无溢出 
+[PASS] w4a16 BLOCK_M=16 TTGIR → nvidia_mma v2 布局 
+[PASS] w4a16 BLOCK_M=128 → tcgen05.mma(第五代张量核) 
+[PASS] _C.so nvfp4_mma_kernel:8 个实例化无寄存器溢出 REG=[48, 58, 60, 64] STACK=[0] 违规=[]
+[PASS] _C.so rht128_warp_kernel:2 个实例化无寄存器溢出 REG=[17] STACK=[0] 违规=[]
+[PASS] _C.so rtr3_mma_kernel:8 个实例化无寄存器溢出 REG=[48, 50, 52, 68, 70] STACK=[0] 违规=[]
+
+ALL PASSED

@@ -330,12 +330,11 @@ def _get_lamq_linear_methods():
             orig_shape = x.shape
             x_2d = x.reshape(-1, layer.K).contiguous()
             # M <= 拐点:RHT + W4A16 mma(张量核);否则 RHT+NVFP4 激活量化 + cutlass FP4 GEMM(分支在 op 内部)
+            # bias 交给 op:mma 分支融进 GEMM 尾声,图里不再有单独的 add 节点(开关 LAMQ_FUSE_BIAS 在 op 里读)
             out = torch.ops.lamq.nvfp4_linear(
                 x_2d, layer.rht_signs, layer.input_global_scale, layer.qweight,
-                layer.scales, layer.alpha, layer.w_inv_gs,
+                layer.scales, layer.alpha, layer.w_inv_gs, bias,
             )
-            if bias is not None:
-                out = out + bias
             return out.reshape(*orig_shape[:-1], layer.N)
 
     _LAMQ_METHODS_CACHE = (LAMQLinearMethod, LAMQRTR3LinearMethod, LAMQNVFP4LinearMethod)
@@ -372,6 +371,10 @@ class LookAtMyQuantConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "LookAtMyQuantConfig":
+        # 会改变被 torch.compile 追踪的图的运行时开关,记进 checkpoint 的 quantization_config 字典:
+        # vLLM 的编译缓存键包含整个 hf_config(这个字典就是 hf_config.quantization_config 本身),
+        # 不含非 VLLM_* 的环境变量 —— 不记的话,切换 LAMQ_EMBED 会静默加载另一种图的编译产物。
+        config["_lamq_runtime"] = {"embed": os.environ.get("LAMQ_EMBED", "bf16").lower()}
         return cls(
             group_size=int(config.get("group_size", 128)),
             ignored_layers=list(config.get("ignored_layers", [])),
@@ -387,8 +390,11 @@ class LookAtMyQuantConfig(QuantizationConfig):
                 UnquantizedEmbeddingMethod,
                 VocabParallelEmbedding,
             )
-            if isinstance(layer, ParallelLMHead) and _lm_head_int8_enabled():
-                return _get_lm_head_method_cls()()
+            if isinstance(layer, ParallelLMHead) and _lm_head_mode() != "bf16":
+                return _get_lm_head_method_cls()(_lm_head_mode())
+            if (isinstance(layer, VocabParallelEmbedding) and not isinstance(layer, ParallelLMHead)
+                    and os.environ.get("LAMQ_EMBED", "bf16").lower() == "int8"):
+                return _get_embed_method_cls()()
             if isinstance(layer, (VocabParallelEmbedding, ParallelLMHead)):
                 return UnquantizedEmbeddingMethod()
         except ImportError:
@@ -411,9 +417,10 @@ class LookAtMyQuantConfig(QuantizationConfig):
         return None
 
 
-def _lm_head_int8_enabled() -> bool:
-    """LAMQ_LMHEAD=int8(默认)/ bf16。int8 时 lm_head 加载后现场量化成 int8 逐行,走 Triton W8A16。"""
-    return os.environ.get("LAMQ_LMHEAD", "int8").lower() == "int8"
+def _lm_head_mode() -> str:
+    """LAMQ_LMHEAD=int8(默认)/ int4 / int4r / nvfp4 / bf16,见 vllm_lamq/dsl/lm_head.py。"""
+    m = os.environ.get("LAMQ_LMHEAD", "int8").lower()
+    return m if m in ("int8", "int4", "int4r", "nvfp4") else "bf16"
 
 
 _LMHEAD_CLS = None
@@ -424,19 +431,21 @@ def _get_lm_head_method_cls():
     if _LMHEAD_CLS is not None:
         return _LMHEAD_CLS
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
-    from vllm_lamq.dsl.w8a16 import quantize_int8_per_row  # 同时注册 lamq::w8a16_linear
+    from vllm_lamq.dsl import lm_head as lmh  # 同时注册 lamq::w8a16_linear / lamq::w4a16_linear
 
-    class LAMQInt8LMHeadMethod(UnquantizedEmbeddingMethod):
-        """lm_head(bf16 checkpoint)→ 加载后量化成 int8 逐行 + Triton W8A16 skinny GEMM。
+    class LAMQLMHeadMethod(UnquantizedEmbeddingMethod):
+        """lm_head(bf16 checkpoint)→ 加载后现场量化(int8 逐行 / int4 g128 / RHT+int4)+ Triton skinny GEMM。
 
         nsys 实测 decode 每步里 bf16 lm_head 在 5090 占 18%、Thor 占约 27%;
-        换成 int8 后单层 5090 快 2.0×、Thor 快 3.3×(Thor 上 cuBLAS 的 bf16 GEMV 只跑到 59% 带宽)。
+        int8 后单层 5090 快 2.1×、Thor 快 2.1×(4640 → 2171 µs)。
+        加载后把 4 个 M 桶的 Triton kernel 先编译好(warmup),服务中不再出现 JIT / autotune 停顿。
         与 embedding 共享权重(tie_word_embeddings)时不量化,退回原实现。
         """
 
-        def __init__(self):
+        def __init__(self, mode: str):
             super().__init__()
             self.tied = False
+            self.mode = mode
 
         def tie_weights(self, layer, embed_tokens):
             self.tied = True
@@ -446,24 +455,70 @@ def _get_lm_head_method_cls():
             if self.tied:
                 return super().process_weights_after_loading(layer)
             w = layer.weight.data
-            q, s = quantize_int8_per_row(w)
-            layer.lamq_w_q = torch.nn.Parameter(q, requires_grad=False)
-            layer.lamq_w_scale = torch.nn.Parameter(s, requires_grad=False)
+            dtype = w.dtype
+            # 量化后的张量(q / s / signs / inv_gs,视 mode 而定)挂成 lamq_* 参数,apply 时按名字取
+            t = lmh.quantize(w, self.mode)
+            for k, v in t.items():
+                setattr(layer, f"lamq_{k}", torch.nn.Parameter(v, requires_grad=False))
+            self.keys = tuple(t)
             # 释放 bf16 原权重(7B 是 1.09 GB);保留一个 0 行的占位,形状元数据不变
             layer.weight = torch.nn.Parameter(w.new_empty((0, w.shape[1])), requires_grad=False)
-            del w
+            del w, t
             torch.cuda.empty_cache()
+            lmh.warmup({k: getattr(layer, f"lamq_{k}") for k in self.keys}, self.mode, dtype)
 
         def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
             if self.tied:
                 return super().apply(layer, x, bias)
-            out = torch.ops.lamq.w8a16_linear(x, layer.lamq_w_q, layer.lamq_w_scale)
+            out = lmh.apply(x, {k: getattr(layer, f"lamq_{k}") for k in self.keys}, self.mode)
             if bias is not None:
                 out = out + bias
             return out
 
-    _LMHEAD_CLS = LAMQInt8LMHeadMethod
+    _LMHEAD_CLS = LAMQLMHeadMethod
     return _LMHEAD_CLS
+
+
+_EMBED_CLS = None
+
+
+def _get_embed_method_cls():
+    """LAMQ_EMBED=int8(可选,阶段 3 内存规划):embedding 表加载后量化成 int8 逐行。
+
+    7B 的 embed_tokens 是 152064×3584 bf16 = 1.09 GB,每步只按 token id 取 M 行;int8 后省 0.55 GB 显存,
+    vLLM 会把它算进 KV cache(5090 上约多 9.5k 个 token 的 KV)。取行 + 反量化写成普通 torch 运算,
+    它在 torch.compile 的图里,Inductor 自动融成一个 gather kernel。
+    模型把 lm_head 绑到 embedding 上(tie_word_embeddings)时,本模块也会被当作 lm_head 调 apply(),
+    所以 apply() 同样用 int8 权重(Triton W8A16)。
+    """
+    global _EMBED_CLS
+    if _EMBED_CLS is not None:
+        return _EMBED_CLS
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+    from vllm_lamq.dsl.w8a16 import quantize_int8_per_row  # 同时注册 lamq::w8a16_linear
+
+    class LAMQInt8EmbeddingMethod(UnquantizedEmbeddingMethod):
+        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            w = layer.weight.data
+            q, s = quantize_int8_per_row(w)
+            layer.lamq_eq = torch.nn.Parameter(q, requires_grad=False)
+            layer.lamq_es = torch.nn.Parameter(s, requires_grad=False)
+            layer.lamq_dtype = w.dtype
+            layer.weight = torch.nn.Parameter(w.new_empty((0, w.shape[1])), requires_grad=False)
+            del w
+            torch.cuda.empty_cache()
+
+        def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+            rows = F.embedding(input_, layer.lamq_eq).float() * layer.lamq_es[input_].unsqueeze(-1)
+            return rows.to(layer.lamq_dtype)
+
+        def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+            out = torch.ops.lamq.w8a16_linear(x, layer.lamq_eq, layer.lamq_es)
+            return out + bias if bias is not None else out
+
+    _EMBED_CLS = LAMQInt8EmbeddingMethod
+    return _EMBED_CLS
 
 
 def __getattr__(name: str):

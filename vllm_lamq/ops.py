@@ -198,15 +198,17 @@ def nvfp4_mma(
     scales_swz: torch.Tensor,
     w_inv_gs: torch.Tensor,
     out: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
 ) -> None:
-    _C.nvfp4_mma_forward(x, qweight, scales_swz, w_inv_gs, out)
+    _C.nvfp4_mma_forward(x, qweight, scales_swz, w_inv_gs, out, bias)
 
 
 @nvfp4_mma.register_fake
-def _(x, qweight, scales_swz, w_inv_gs, out) -> None:
+def _(x, qweight, scales_swz, w_inv_gs, out, bias=None) -> None:
     return None
 
 
+_FUSE_BIAS = os.environ.get("LAMQ_FUSE_BIAS", "1") != "0"
 _ENV_NVFP4_MAX_M = os.environ.get("LAMQ_NVFP4_SMALL_M")
 _NVFP4_MAX_M_CACHE: dict[int, int] = {}
 
@@ -238,8 +240,15 @@ def nvfp4_linear(
     scales_swz: torch.Tensor,
     alpha: torch.Tensor,
     w_inv_gs: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """x: [M, K](未旋转)。分支放在 custom op 内部,torch.compile 不会对 M 做特化。"""
+    """x: [M, K](未旋转)。分支放在 custom op 内部,torch.compile 不会对 M 做特化。
+
+    bias(可选)在 mma 分支里融进 kernel 尾声(epilogue fusion):图里就没有单独的 add 节点,
+    Inductor 不再为 qkv 的 bias 生成 triton_poi_fused_add_* kernel(Qwen2 每层一个)。
+    LAMQ_FUSE_BIAS=0 时在 op 里单独加(对照用)。开关放在 op 内部而不是插件的 apply 里:
+    apply 会被 Dynamo 追踪,而 vLLM 的编译缓存键不含我们的环境变量,切换开关会加载到另一种图。
+    """
     M, K = x.shape
     N = qweight.shape[0]
     if M == 0:
@@ -248,7 +257,9 @@ def nvfp4_linear(
         x_rot = torch.empty_like(x)
         _C.rht128_forward(x, signs, x_rot)
         out = torch.empty((M, N), device=x.device, dtype=x.dtype)
-        _C.nvfp4_mma_forward(x_rot, qweight, scales_swz, w_inv_gs, out)
+        _C.nvfp4_mma_forward(x_rot, qweight, scales_swz, w_inv_gs, out, bias if _FUSE_BIAS else None)
+        if bias is not None and not _FUSE_BIAS:
+            out += bias
         return out
     from vllm import _custom_ops as vops
 
@@ -256,11 +267,14 @@ def nvfp4_linear(
     a_fp4 = torch.empty((M, K // 2), device=x.device, dtype=torch.uint8)
     a_sf = torch.empty((M_pad, K // 16), device=x.device, dtype=torch.float8_e4m3fn)
     _C.rht128_nvfp4_quant_forward(x, signs, a_gs, a_fp4, a_sf)
-    return vops.cutlass_scaled_fp4_mm(a_fp4, qweight, a_sf, scales_swz, alpha, x.dtype)
+    out = vops.cutlass_scaled_fp4_mm(a_fp4, qweight, a_sf, scales_swz, alpha, x.dtype)
+    if bias is not None:
+        out += bias
+    return out
 
 
 @nvfp4_linear.register_fake
-def _(x, signs, a_gs, qweight, scales_swz, alpha, w_inv_gs) -> torch.Tensor:
+def _(x, signs, a_gs, qweight, scales_swz, alpha, w_inv_gs, bias=None) -> torch.Tensor:
     return x.new_empty((x.shape[0], qweight.shape[0]))
 
 

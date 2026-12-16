@@ -1,0 +1,25 @@
+W1216 09:44:18.153000 1232401 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1216 09:44:18.153000 1232401 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1216 09:44:18.153000 1232401 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+=== NVIDIA GeForce RTX 5090 (sm120) | lm_head N=152064 K=3584 ===
+  w8a16 M=  1(桶  16):autotune 24 个候选用了    2.1 s → BLOCK_N: 128, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 17(桶  32):autotune 24 个候选用了    1.9 s → BLOCK_N: 64, BLOCK_K: 256, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 33(桶  64):autotune 24 个候选用了    1.5 s → BLOCK_N: 64, BLOCK_K: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 65(桶 128):autotune 24 个候选用了    0.5 s → BLOCK_N: 128, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M=  1(桶  16):autotune 18 个候选用了    2.1 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  w4a16 M= 17(桶  32):autotune 18 个候选用了    2.2 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M= 33(桶  64):autotune 18 个候选用了    2.0 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M= 65(桶 128):autotune 18 个候选用了    0.9 s → BLOCK_N: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+
+写回调参库(kernel 运行时按设备 + M 桶查这张表,查到就不再 autotune):
+  w8a16 sm120: {16: (128, 128, 8, 3), 32: (64, 256, 4, 3), 64: (64, 128, 4, 3), 128: (128, 128, 8, 3)} → /home/net/laqt/vllm_lamq/dsl/pretuned.json
+  w4a16 sm120: {16: (128, 128, 4, 4), 32: (128, 128, 4, 3), 64: (128, 128, 4, 3), 128: (128, 128, 8, 3)} → /home/net/laqt/vllm_lamq/dsl/pretuned.json
+
+字节:bf16 1090 MB | int8 546 MB | int4 g128 281 MB | nvfp4 307 MB
+   M |     bf16 |     int8   GB/s |     int4   GB/s | int4+rht |    nvfp4   GB/s |    量化误差 int8    int4   int4r   nvfp4
+   1 |  694.4us |  328.3us   1662 |  234.4us   1199 |  235.4us |  185.5us   1652 |     8.79e-03 1.18e-01 1.18e-01 9.55e-02
+   4 |  653.0us |  329.6us   1655 |  234.1us   1201 |  236.3us |  186.6us   1643 |     8.76e-03 1.17e-01 1.17e-01 9.51e-02
+   8 |  654.8us |  330.1us   1653 |  234.6us   1198 |  236.7us |  187.9us   1631 |     8.75e-03 1.17e-01 1.17e-01 9.52e-02
+  16 |  657.1us |  332.2us   1642 |  236.4us   1189 |  238.5us |  375.6us    816 |     8.77e-03 1.17e-01 1.17e-01 9.52e-02
+  64 |  678.8us |  402.1us   1357 |  520.0us    540 |  522.7us | 1500.4us    204 |     8.75e-03 1.17e-01 1.17e-01 9.52e-02
+ 256 | 1304.9us | 1452.7us    376 | 2267.2us    124 | 2200.7us | 6237.4us     49 |     8.75e-03 1.17e-01 1.17e-01 9.52e-02

@@ -1,0 +1,12 @@
+=== NVIDIA GeForce RTX 5090 sm_120 ===
+[PASS] w8a16 BLOCK_M=16 → mma.sync + cp.async,无溢出 
+[PASS] w8a16 BLOCK_M=16 TTGIR → nvidia_mma v2 布局 
+[PASS] w8a16 BLOCK_M=128 → mma.sync(sm_120 没有 tcgen05) 
+[PASS] w4a16 BLOCK_M=16 → mma.sync + cp.async,无溢出 
+[PASS] w4a16 BLOCK_M=16 TTGIR → nvidia_mma v2 布局 
+[PASS] w4a16 BLOCK_M=128 → mma.sync(sm_120 没有 tcgen05) 
+[PASS] _C.so nvfp4_mma_kernel:8 个实例化无寄存器溢出 REG=[48, 58, 60, 64] STACK=[0] 违规=[]
+[PASS] _C.so rht128_warp_kernel:2 个实例化无寄存器溢出 REG=[16, 18] STACK=[0] 违规=[]
+[PASS] _C.so rtr3_mma_kernel:8 个实例化无寄存器溢出 REG=[48, 51, 52, 64, 68, 69] STACK=[0, 8] 违规=[]
+
+ALL PASSED

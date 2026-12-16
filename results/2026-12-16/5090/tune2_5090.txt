@@ -1,0 +1,21 @@
+=== NVIDIA GeForce RTX 5090 (sm120) | lm_head N=152064 K=3584 ===
+  w8a16 M=  1(桶  16):autotune 24 个候选用了    7.6 s → BLOCK_N: 128, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 17(桶  32):autotune 24 个候选用了    8.9 s → BLOCK_N: 64, BLOCK_K: 256, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 33(桶  64):autotune 24 个候选用了   10.3 s → BLOCK_N: 64, BLOCK_K: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 65(桶 128):autotune 24 个候选用了   14.0 s → BLOCK_N: 128, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M=  1(桶  16):autotune 18 个候选用了    5.8 s → BLOCK_N: 64, num_warps: 4, num_ctas: 1, num_stages: 5, maxnreg: None
+  w4a16 M= 17(桶  32):autotune 18 个候选用了    6.3 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M= 33(桶  64):autotune 18 个候选用了    8.1 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M= 65(桶 128):autotune 18 个候选用了   13.2 s → BLOCK_N: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+
+写回调参库(kernel 运行时按设备 + M 桶查这张表,查到就不再 autotune):
+  w8a16 sm120: {16: (128, 128, 8, 3), 32: (64, 256, 8, 3), 64: (64, 128, 4, 3), 128: (128, 128, 8, 3)} → /home/net/laqt/vllm_lamq/dsl/pretuned.json
+  w4a16 sm120: {16: (64, 128, 4, 5), 32: (128, 128, 4, 3), 64: (128, 128, 4, 3), 128: (128, 128, 8, 3)} → /home/net/laqt/vllm_lamq/dsl/pretuned.json
+
+字节:bf16 1090 MB | int8 546 MB | int4 g128 281 MB
+   M |     bf16 |     int8   GB/s |     int4   GB/s | int4+rht | int4/int8 |    量化误差 int8    int4   int4r
+   1 |  694.7us |  328.0us   1663 |  227.0us   1238 |  226.5us |     1.45× |     8.79e-03 1.18e-01 1.18e-01
+   4 |  652.8us |  328.6us   1661 |  227.6us   1235 |  228.0us |     1.44× |     8.76e-03 1.17e-01 1.17e-01
+  16 |  657.2us |  331.9us   1644 |  230.8us   1217 |  230.7us |     1.44× |     8.76e-03 1.17e-01 1.17e-01
+  64 |  678.8us |  399.1us   1367 |  521.8us    539 |  522.6us |     0.76× |     8.76e-03 1.17e-01 1.17e-01
+ 256 | 1304.8us | 1475.5us    370 | 2337.4us    120 | 2370.5us |     0.63× |     8.76e-03 1.17e-01 1.17e-01

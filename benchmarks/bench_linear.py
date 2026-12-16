@@ -48,9 +48,12 @@ def bench_calls(fns, reps=20) -> float:
     with torch.cuda.graph(g, stream=s):
         for f in fns:
             f()
-    for _ in range(3):
+    # 按时间预热 1 s(不是固定次数):Thor 上刚分配完大块内存后,前几百毫秒的计时会慢 30% 以上,
+    # 只回放 3 次时,同一层先测的 M 比后测的 M 慢,看起来像 M 越大越快(roofline_decode 第一版就是这样)
+    t_end = time.perf_counter() + 1.0
+    while time.perf_counter() < t_end:
         g.replay()
-    torch.cuda.synchronize()
+        torch.cuda.synchronize()
     # 取 3 段计时的中位数:Thor 上刚分配完大块内存后的第一段计时会慢 30% 左右(原因未查清,
     # 不是 GPU/EMC 降频 —— 两者都已锁定),单次计时会把它当成 kernel 本身的差异
     ts = []

@@ -1,0 +1,21 @@
+=== NVIDIA Thor (sm110) | lm_head N=152064 K=3584 ===
+  w8a16 M=  1(桶  16):autotune 24 个候选用了   12.1 s → BLOCK_N: 128, BLOCK_K: 256, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  w8a16 M= 17(桶  32):autotune 24 个候选用了   14.3 s → BLOCK_N: 64, BLOCK_K: 256, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 33(桶  64):autotune 24 个候选用了   20.0 s → BLOCK_N: 128, BLOCK_K: 256, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 65(桶 128):autotune 24 个候选用了   23.5 s → BLOCK_N: 128, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M=  1(桶  16):autotune 18 个候选用了    9.4 s → BLOCK_N: 64, num_warps: 8, num_ctas: 1, num_stages: 5, maxnreg: None
+  w4a16 M= 17(桶  32):autotune 18 个候选用了   10.3 s → BLOCK_N: 64, num_warps: 8, num_ctas: 1, num_stages: 5, maxnreg: None
+  w4a16 M= 33(桶  64):autotune 18 个候选用了   13.9 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  w4a16 M= 65(桶 128):autotune 18 个候选用了   20.3 s → BLOCK_N: 64, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+
+_PRETUNED 表(贴进 vllm_lamq/dsl/w8a16.py / w4a16.py):
+  w8a16: "sm110": {16: (128, 256, 4, 4), 32: (64, 256, 8, 3), 64: (128, 256, 8, 3), 128: (128, 128, 8, 3)},
+  w4a16: "sm110": {16: (64, 128, 8, 5), 32: (64, 128, 8, 5), 64: (128, 128, 4, 4), 128: (64, 128, 4, 3)},
+
+字节:bf16 1090 MB | int8 546 MB | int4 g128 281 MB
+   M |     bf16 |     int8   GB/s |     int4   GB/s | int4+rht | int4/int8 |    量化误差 int8    int4   int4r
+   1 | 7443.4us | 2271.1us    240 | 2517.9us    112 | 2445.2us |     0.90× |     8.74e-03 1.17e-01 1.17e-01
+   4 | 7398.5us | 2324.3us    235 | 2557.7us    110 | 2463.6us |     0.91× |     8.76e-03 1.17e-01 1.17e-01
+  16 | 7260.9us | 2265.2us    241 | 2591.0us    108 | 2530.5us |     0.87× |     8.75e-03 1.17e-01 1.17e-01
+  64 | 7117.3us | 2354.4us    232 | 2867.4us     98 | 2792.6us |     0.82× |     8.75e-03 1.17e-01 1.17e-01
+ 256 | 5893.0us | 6306.0us     87 | 9602.7us     29 | 9612.2us |     0.66× |     8.76e-03 1.17e-01 1.17e-01

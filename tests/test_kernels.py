@@ -6,6 +6,8 @@
 4. rtr3_gemv / rtr3_gemv_pair / rtr3_mma 与 rtr3_dequant + mm 互相对拍,rtr3_linear 各分发分支整体对拍。
 5. NVFP4 LDLQ:H=I 时必须退化为 RTN;相关 H 下代理损失必须低于 RTN。
 6. dsl/w8a16(Triton,lm_head 用)对 int8 反量化 fp32 参考,M=1..300、N/K 非块整数倍、bf16/fp16。
+7. dsl/w4a16(int4 g128)对 int4 反量化 fp32 参考;int4r(RHT + int4)整体对拍。
+8. PDL / 权重预取的 4 种启动选项,在 eager 与 CUDA Graph 回放下与基线逐位相同(链式 4 层,暴露读写竞争)。
 """
 import sys
 
@@ -105,6 +107,11 @@ for (N, K) in [(4608, 3584), (3584, 18944)]:
         # mma 分支激活不量化(W4A16),误差只来自输出取整;cutlass 分支多了激活 FP4 量化(约 10%)
         tol = 6e-3 if branch == "mma" else 0.15
         check(f"nvfp4_linear N={N} K={K} M={M} [{branch}]", e < tol, f"rel_err={e:.2e}")
+        # bias 尾声融合:mma 分支在 kernel 里加,cutlass 分支在 op 里加;都要等于"不带 bias 的结果 + bias"
+        bias = (torch.randn((N,), device=dev) * ref.std()).bfloat16()
+        out_b = torch.ops.lamq.nvfp4_linear(x, sg, a_gs, q, sf, alpha, 1.0 / b_gs, bias)
+        e_b = rel_err(out_b, ref + bias.float())
+        check(f"nvfp4_linear+bias N={N} K={K} M={M} [{branch}]", e_b < tol, f"rel_err={e_b:.2e}")
 
 # ---------------------------------------------------------------- 3. fused quant
 print("\n=== 3. rht128_nvfp4_quant vs rht128 + vLLM scaled_fp4_quant ===")
@@ -245,6 +252,114 @@ for dtype in (torch.bfloat16, torch.float16):
         tol = 6e-3 if dtype == torch.bfloat16 else 1.5e-3
         check(f"w8a16 {str(dtype)[6:]} N={N} K={K} M∈1..300", ok_q and worst < tol,
               f"量化误差≤半步={ok_q} worst rel_err={worst:.2e}")
+
+# ---------------------------------------------------------------- 7. Triton W4A16(int4 lm_head)
+print("\n=== 7. dsl/w4a16(int4 g128,组内低/高半字节布局)vs int4 反量化 fp32 参考;RHT 版整体对拍 ===")
+from vllm_lamq.dsl import lm_head as lmh  # noqa: E402
+from vllm_lamq.dsl.w4a16 import dequantize_int4_g128, quantize_int4_g128, w4a16_linear  # noqa: E402
+
+for dtype in (torch.bfloat16, torch.float16):
+    for (N, K) in [(1000, 1024), (4100, 3584)]:         # N 不是 BLOCK_N 的整数倍,走 mask 路径
+        w = (torch.randn((N, K), device=dev) * 0.02).to(dtype)
+        q, s = quantize_int4_g128(w)
+        w_deq = dequantize_int4_g128(q, s)
+        half_step = (s.float().repeat_interleave(128, dim=1) * 0.51)
+        ok_q = bool(((w_deq - w.float()).abs() <= half_step + 1e-6).all())
+        worst = 0.0
+        for M in (1, 5, 16, 17, 33, 100, 300):
+            x = torch.randn((M, K), device=dev, dtype=dtype)
+            out = w4a16_linear(x, q, s)
+            worst = max(worst, rel_err(out, x.float() @ w_deq.t()) if torch.isfinite(out).all() else float("inf"))
+        tol = 6e-3 if dtype == torch.bfloat16 else 1.5e-3
+        check(f"w4a16 {str(dtype)[6:]} N={N} K={K} M∈1..300", ok_q and worst < tol,
+              f"量化误差≤半步={ok_q} worst rel_err={worst:.2e}")
+# int4r:x_rot·W_rotᵀ 与 x·Wᵀ 只差 int4 量化误差;对"旋转后反量化"的参考则只差累加顺序
+N, K = 2048, 3584
+w = (torch.randn((N, K), device=dev) * 0.02).bfloat16()
+t = lmh.quantize(w, "int4r")
+x = torch.randn((8, K), device=dev, dtype=torch.bfloat16)
+xr = torch.empty_like(x)
+torch.ops.lamq.rht128(x, t["signs"], xr)
+e_kernel = rel_err(lmh.apply(x, t, "int4r"), xr.float() @ dequantize_int4_g128(t["q"], t["s"]).t())
+e_model = rel_err(lmh.apply(x, t, "int4r"), x.float() @ w.float().t())
+check("int4r lm_head(rht128 + w4a16)", e_kernel < 6e-3 and e_model < 0.15,
+      f"对旋转参考 {e_kernel:.2e},对 bf16 原权重 {e_model:.2e}(int4 量化本身)")
+# nvfp4 lm_head:RHT + vLLM scaled_fp4_quant 打包,复用 nvfp4_mma;M > 8 按 8 行切片
+t = lmh.quantize(w, "nvfp4")
+w_deq_rot = dequant_nvfp4(t["q"], t["s"], 1.0 / t["inv_gs"], N, K)
+worst_k = worst_m = 0.0
+for M in (1, 8, 20):
+    x = torch.randn((M, K), device=dev, dtype=torch.bfloat16)
+    xr = torch.empty_like(x)
+    torch.ops.lamq.rht128(x, t["signs"], xr)
+    y = lmh.apply(x, t, "nvfp4")
+    worst_k = max(worst_k, rel_err(y, xr.float() @ w_deq_rot.t()))
+    worst_m = max(worst_m, rel_err(y, x.float() @ w.float().t()))
+check("nvfp4 lm_head(rht128 + nvfp4_mma,M∈1/8/20)", worst_k < 6e-3 and worst_m < 0.15,
+      f"对旋转参考 {worst_k:.2e},对 bf16 原权重 {worst_m:.2e}(NVFP4 量化本身)")
+
+# ---------------------------------------------------------------- 8. PDL / 预取 / CUDA Graph
+print("\n=== 8. PDL 与权重预取:4 种启动选项 × eager / CUDA Graph,结果必须与基线逐位相同 ===")
+# 链式 4 层(上一层输出是下一层输入):PDL 的 griddepcontrol.wait 放错位置时,下一层会读到旧的 x,
+# 这种竞争在 graph 回放里最容易暴露,所以每种选项回放 5 次逐次比较。
+N = K = 3584
+sg = (torch.randint(0, 2, (K,), device=dev) * 2 - 1).float()
+layers = []
+for _ in range(4):
+    q_, sf_, gs_ = quant_weight(N, K, torch.bfloat16)
+    a_gs_ = torch.tensor([10.0], device=dev)
+    layers.append((q_, sf_, (1.0 / (a_gs_ * gs_)).contiguous(), (1.0 / gs_).contiguous(), a_gs_))
+c3 = torch.randint(-2**31, 2**31 - 1, (N, K * 3 // 32), device=dev, dtype=torch.int32)
+sc3 = (torch.rand((N,), device=dev) * 0.002).half()
+lut3 = (torch.randn((4096,), device=dev) * 0.5).half()
+lut3_2 = vllm_lamq.ops.rtr3_make_lut2(lut3) if vllm_lamq.ops.rtr3_pair_lut_supported(dev) else None
+
+
+def chain_nvfp4(x):
+    for q_, sf_, al_, ig_, ag_ in layers:
+        x = torch.ops.lamq.nvfp4_linear(x, sg, ag_, q_, sf_, al_, ig_) * 0.05
+    return x
+
+
+def chain_rtr3(x):
+    for _ in range(4):
+        xr_ = torch.empty_like(x)
+        torch.ops.lamq.rht128(x, sg, xr_)
+        y = torch.empty_like(x)
+        torch.ops.lamq.rtr3_linear(xr_, c3, sc3, lut3, y, lut3_2)
+        x = y
+    return x
+
+
+for name, fn, Ms in (("nvfp4", chain_nvfp4, (1, 4, 8)), ("rtr3", chain_rtr3, (1, 8, 16))):
+    for M in Ms:
+        x0 = torch.randn((M, K), device=dev, dtype=torch.bfloat16)
+        vllm_lamq._C.set_launch_options(0, 0)
+        base = fn(x0.clone())
+        mism = []
+        for pdl in (0, 1):
+            for pf in (0, 1):
+                vllm_lamq._C.set_launch_options(pdl, pf)
+                if not torch.equal(fn(x0.clone()), base):
+                    mism.append(f"eager pdl={pdl} pf={pf}")
+                xs = x0.clone()
+                s_ = torch.cuda.Stream()
+                s_.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s_):
+                    fn(xs)
+                torch.cuda.current_stream().wait_stream(s_)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=s_):
+                    yg = fn(xs)
+                for _ in range(5):
+                    yg.zero_()
+                    g.replay()
+                    torch.cuda.synchronize()
+                    if not torch.equal(yg, base):
+                        mism.append(f"graph pdl={pdl} pf={pf}")
+                        break
+        check(f"{name} 链式 4 层 M={M}:PDL/预取 × eager/graph 与基线逐位相同", not mism, ", ".join(mism))
+vllm_lamq._C.set_launch_options(-1, -1)
 
 print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED: {FAILS}'}")
 sys.exit(1 if FAILS else 0)

@@ -1,0 +1,5 @@
+lm_head  | 方式       |    冷缓存 s |    热缓存 s
+int8     | autotune |     46.0 |      6.6
+int8     | 预调表      |      1.8 |      0.8
+int4     | autotune |     38.2 |      8.0
+int4     | 预调表      |      2.1 |      0.7

@@ -1,0 +1,21 @@
+=== NVIDIA GeForce RTX 5090 (sm120) | lm_head N=152064 K=3584 ===
+  w8a16 M=  1(桶  16):autotune 24 个候选用了    7.5 s → BLOCK_N: 128, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 17(桶  32):autotune 24 个候选用了    8.7 s → BLOCK_N: 64, BLOCK_K: 256, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 33(桶  64):autotune 24 个候选用了   10.9 s → BLOCK_N: 64, BLOCK_K: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 65(桶 128):autotune 24 个候选用了   17.2 s → BLOCK_N: 128, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M=  1(桶  16):autotune 18 个候选用了    6.8 s → BLOCK_N: 64, num_warps: 4, num_ctas: 1, num_stages: 5, maxnreg: None
+  w4a16 M= 17(桶  32):autotune 18 个候选用了    6.5 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M= 33(桶  64):autotune 18 个候选用了    7.8 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M= 65(桶 128):autotune 18 个候选用了   13.3 s → BLOCK_N: 64, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+
+_PRETUNED 表(贴进 vllm_lamq/dsl/w8a16.py / w4a16.py):
+  w8a16: "sm120": {16: (128, 128, 8, 3), 32: (64, 256, 8, 3), 64: (64, 128, 4, 3), 128: (128, 128, 8, 3)},
+  w4a16: "sm120": {16: (64, 128, 4, 5), 32: (128, 128, 4, 3), 64: (128, 128, 4, 3), 128: (64, 128, 4, 3)},
+
+字节:bf16 1090 MB | int8 546 MB | int4 g128 281 MB
+   M |     bf16 |     int8   GB/s |     int4   GB/s | int4+rht | int4/int8 |    量化误差 int8    int4   int4r
+   1 |  694.5us |  327.7us   1665 |  221.2us   1271 |  222.3us |     1.48× |     8.79e-03 1.18e-01 1.18e-01
+   4 |  652.3us |  328.7us   1660 |  222.5us   1263 |  223.7us |     1.48× |     8.76e-03 1.17e-01 1.17e-01
+  16 |  657.0us |  331.9us   1644 |  224.5us   1252 |  225.4us |     1.48× |     8.76e-03 1.17e-01 1.17e-01
+  64 |  679.1us |  398.3us   1370 |  387.1us    726 |  382.5us |     1.03× |     8.76e-03 1.17e-01 1.17e-01
+ 256 | 1320.9us | 1457.1us    374 | 2296.6us    122 | 2308.7us |     0.63× |     8.76e-03 1.17e-01 1.17e-01

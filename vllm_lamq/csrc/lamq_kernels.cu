@@ -10,11 +10,94 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <utility>
 
 static inline int get_sm_count(int dev) {
     int sm_count = 0;
     cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
     return sm_count > 0 ? sm_count : 80;
+}
+
+// ---------------------------------------------------------------------------------------------
+// kernel 间调度:PDL(programmatic dependent launch,sm_90+)
+//
+// decode 每个线性层是 rht128 → nvfp4_mma(或 rtr3_mma)两个紧挨着的 kernel。mma 要读的权重 / scale /
+// 查找表与 rht128 无关,只有激活 x 依赖它。PDL 下:
+//   * rht128 一开始就 griddepcontrol.launch_dependents,允许下一个 kernel 提前上 SM;
+//   * mma 先发出与上一个 kernel 无关的读(权重第一块 / 128 KB 查找表),再 griddepcontrol.wait
+//     (等前一个 grid 完全结束且写入可见)之后才读 x、写输出。
+// griddepcontrol.wait 在没有以 PDL 方式启动时立即返回,所以 kernel 代码不变,开关只影响启动属性。
+// 开关:环境变量 LAMQ_PDL(默认 1)、LAMQ_MMA_PREFETCH(nvfp4_mma 每个 warp 多预取一块权重:
+// 0 / 1 / auto,默认 auto = 只在 SM ≤ 96 的卡(Thor)且 M ≥ 4 时开 —— 实测 5090 上预取慢 ~2%,
+// Thor 上 M=4/8 快 ~1.5%、M=1 慢 0.7%,见 benchmarks/bench_pdl.py);
+// 测试 / 基准可用 _C.set_launch_options(pdl, prefetch) 在运行时切换(prefetch: 0/1/2=auto,-1 重读环境变量)。
+// ---------------------------------------------------------------------------------------------
+static int g_pdl = -1;
+static int g_mma_prefetch = -1;
+
+static inline int env_flag(const char* name, int dflt) {
+    const char* e = std::getenv(name);
+    return (e == nullptr || e[0] == '\0') ? dflt : (e[0] != '0');
+}
+
+static inline int env_tristate(const char* name) {  // 未设 / auto → 2,"0" → 0,其他 → 1
+    const char* e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0' || e[0] == 'a' || e[0] == 'A') return 2;
+    return e[0] != '0';
+}
+
+static inline bool use_pdl(int dev) {
+    if (g_pdl < 0) g_pdl = env_flag("LAMQ_PDL", 1);
+    if (!g_pdl) return false;
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    return major >= 9;
+}
+
+static inline bool use_mma_prefetch(int dev, int M) {
+    if (g_mma_prefetch < 0) g_mma_prefetch = env_tristate("LAMQ_MMA_PREFETCH");
+    if (g_mma_prefetch == 2) return get_sm_count(dev) <= 96 && M >= 4;
+    return g_mma_prefetch != 0;
+}
+
+void set_launch_options(int64_t pdl, int64_t mma_prefetch) {
+    g_pdl = static_cast<int>(pdl);
+    g_mma_prefetch = static_cast<int>(mma_prefetch);
+}
+
+std::vector<int64_t> get_launch_options() {
+    if (g_pdl < 0) g_pdl = env_flag("LAMQ_PDL", 1);
+    if (g_mma_prefetch < 0) g_mma_prefetch = env_tristate("LAMQ_MMA_PREFETCH");
+    return {g_pdl, g_mma_prefetch};
+}
+
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;\n" :::);
+#endif
+}
+
+template <typename... KArgs, typename... Args>
+static void launch_k(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, bool pdl,
+                     Args&&... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = pdl ? 1 : 0;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...));
 }
 
 template <typename scalar_t>
@@ -143,6 +226,9 @@ __global__ void rht128_warp_kernel(
     int64_t blocks_per_row,
     int64_t K
 ) {
+    // PDL:先放行下一个 kernel(它在 griddepcontrol.wait 之前只读与本 kernel 无关的数据),再等上一个 kernel
+    pdl_launch_dependents();
+    pdl_wait();
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int64_t blk_idx = static_cast<int64_t>(blockIdx.x) * 4 + warp_id;
@@ -898,26 +984,22 @@ void rht128_forward(torch::Tensor x, torch::Tensor signs, torch::Tensor out) {
     const int64_t blocks_per_row = K / 128;
     const int64_t total_blocks = M * blocks_per_row;
     const int64_t grid_x = (total_blocks + 3) / 4;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
+    const int dev = x.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    const bool pdl = use_pdl(dev);
+    const dim3 grid(static_cast<unsigned>(grid_x));
 
     if (x.scalar_type() == torch::kBFloat16) {
-        rht128_warp_kernel<__nv_bfloat16><<<dim3(static_cast<unsigned>(grid_x)), dim3(128), 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-            signs.data_ptr<float>(),
-            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-            total_blocks, blocks_per_row, K
-        );
+        launch_k(rht128_warp_kernel<__nv_bfloat16>, grid, dim3(128), 0, stream, pdl,
+                 reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), signs.data_ptr<float>(),
+                 reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), total_blocks, blocks_per_row, K);
     } else if (x.scalar_type() == torch::kFloat16) {
-        rht128_warp_kernel<__half><<<dim3(static_cast<unsigned>(grid_x)), dim3(128), 0, stream>>>(
-            reinterpret_cast<const __half*>(x.data_ptr()),
-            signs.data_ptr<float>(),
-            reinterpret_cast<__half*>(out.data_ptr()),
-            total_blocks, blocks_per_row, K
-        );
+        launch_k(rht128_warp_kernel<__half>, grid, dim3(128), 0, stream, pdl,
+                 reinterpret_cast<const __half*>(x.data_ptr()), signs.data_ptr<float>(),
+                 reinterpret_cast<__half*>(out.data_ptr()), total_blocks, blocks_per_row, K);
     } else {
         TORCH_CHECK(false, "rht128 only supports bfloat16/float16");
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void ldlq_block128_forward(
@@ -1604,12 +1686,15 @@ __device__ __forceinline__ uint32_t dec_fp4x2_scaled(uint32_t byte, __half2 s) {
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 
-template <typename scalar_t, int NT>
+// PF:每个 warp 在算第 ch 块时已经发出第 ch+8 块的权重读(寄存器双缓冲),一个 warp 同时有两块在路上。
+// 第一块权重在 griddepcontrol.wait 之前发出,PDL 启动时与上一个 kernel(rht128)重叠。
+template <typename scalar_t, int NT, bool PF>
 __global__ void __launch_bounds__(256) nvfp4_mma_kernel(
     const scalar_t* __restrict__ X,      // [M, K]
     const uint8_t* __restrict__ W,       // [N, K/2]
     const uint8_t* __restrict__ SF,      // cutlass swizzle
     const float* __restrict__ WSCALE,    // [1] = 1 / weight_global_scale
+    const scalar_t* __restrict__ BIAS,   // [N] 或 nullptr:尾声融合(epilogue fusion)的 bias
     scalar_t* __restrict__ OUT,          // [M, N]
     int M, int N, int K
 ) {
@@ -1650,14 +1735,33 @@ __global__ void __launch_bounds__(256) nvfp4_mma_kernel(
         for (int i = 0; i < 4; ++i) c[n][i] = 0.0f;
     }
 
+    // 注意(阶段 5 寄存器分析):不要对这些 uint4 取地址再按下标读(&wa → uint32_t*)。它们在循环里被重新赋值
+    // (双缓冲),取了地址的变量 nvcc 会放进本地内存栈帧(cuobjdump 显示 STACK:8),tests/test_ir.py 会报出来。
+    // 所以按值返回结构体、按分量取字(u4_word 的下标在展开后是常数,选择会被折叠掉)。
+    struct WChunk { uint4 a, b; uint16_t sa, sb; };
+    auto load_w = [&](int chx) -> WChunk {
+        WChunk r;
+        r.a = va ? ldg_stream_u4(wa_p + (chx << 6)) : make_uint4(0u, 0u, 0u, 0u);
+        r.b = vb ? ldg_stream_u4(wb_p + (chx << 6)) : make_uint4(0u, 0u, 0u, 0u);
+        const int kt = (chx << 1) + (t >> 1);
+        r.sa = va ? ldg_stream_u16(sf_tile + (static_cast<int64_t>(kt) << 9) + sfa_off) : 0;
+        r.sb = vb ? ldg_stream_u16(sf_tile + (static_cast<int64_t>(kt) << 9) + sfb_off) : 0;
+        return r;
+    };
+    auto u4_word = [](const uint4& v, int i) -> uint32_t { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; };
+
+    // 与上一个 kernel 无关:先把第一块权重 / scale 的读发出去,再等 rht128 写完 x
+    WChunk cur = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), 0, 0};
+    if (warp < nchunk) cur = load_w(warp);
+    pdl_wait();
+
     for (int ch = warp; ch < nchunk; ch += 8) {
-        const uint4 wa = va ? ldg_stream_u4(wa_p + (ch << 6)) : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 wb = vb ? ldg_stream_u4(wb_p + (ch << 6)) : make_uint4(0u, 0u, 0u, 0u);
-        const int kt = (ch << 1) + (t >> 1);
-        const uint16_t sa_raw = va ? ldg_stream_u16(sf_tile + (static_cast<int64_t>(kt) << 9) + sfa_off) : 0;
-        const uint16_t sb_raw = vb ? ldg_stream_u16(sf_tile + (static_cast<int64_t>(kt) << 9) + sfb_off) : 0;
-        const __half2_raw sa_hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(sa_raw), __NV_E4M3);
-        const __half2_raw sb_hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(sb_raw), __NV_E4M3);
+        WChunk nxt = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u), 0, 0};
+        if constexpr (PF) {
+            if (ch + 8 < nchunk) nxt = load_w(ch + 8);
+        }
+        const __half2_raw sa_hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(cur.sa), __NV_E4M3);
+        const __half2_raw sb_hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(cur.sb), __NV_E4M3);
         const __half2 sa = *reinterpret_cast<const __half2*>(&sa_hr);
         const __half2 sb = *reinterpret_cast<const __half2*>(&sb_hr);
         const __half2 sa0 = __low2half2(sa), sa1 = __high2half2(sa);
@@ -1671,8 +1775,6 @@ __global__ void __launch_bounds__(256) nvfp4_mma_kernel(
                 xr1[i] = vx1 ? __ldg(reinterpret_cast<const uint4*>(x1_p + (ch << 7)) + i) : make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        const uint32_t* wa_w = reinterpret_cast<const uint32_t*>(&wa);
-        const uint32_t* wb_w = reinterpret_cast<const uint32_t*>(&wb);
         const uint32_t* x0_w = reinterpret_cast<const uint32_t*>(xr0);
         const uint32_t* x1_w = reinterpret_cast<const uint32_t*>(xr1);
 
@@ -1681,14 +1783,19 @@ __global__ void __launch_bounds__(256) nvfp4_mma_kernel(
             // 第 j 步:物理元素 4j..4j+3 = 字节 2j、2j+1;所在 16 元素块 = 2t + (j>>2)
             const __half2 s_a = (j < 4) ? sa0 : sa1;
             const __half2 s_b = (j < 4) ? sb0 : sb1;
-            const uint32_t wa16 = wa_w[j >> 1] >> ((j & 1) << 4);
-            const uint32_t wb16 = wb_w[j >> 1] >> ((j & 1) << 4);
+            const uint32_t wa16 = u4_word(cur.a, j >> 1) >> ((j & 1) << 4);
+            const uint32_t wb16 = u4_word(cur.b, j >> 1) >> ((j & 1) << 4);
             const uint32_t a0 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wa16, s_a));
             const uint32_t a2 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wa16 >> 8, s_a));
             const uint32_t a1 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wb16, s_b));
             const uint32_t a3 = f16x2_to_op<scalar_t>(dec_fp4x2_scaled(wb16 >> 8, s_b));
             mma_16816<scalar_t>(c[0], a0, a1, a2, a3, x0_w[2 * j], x0_w[2 * j + 1]);
             if constexpr (NT > 1) mma_16816<scalar_t>(c[1], a0, a1, a2, a3, x1_w[2 * j], x1_w[2 * j + 1]);
+        }
+        if constexpr (PF) {
+            cur = nxt;
+        } else {
+            if (ch + 8 < nchunk) cur = load_w(ch + 8);
         }
     }
 
@@ -1714,7 +1821,10 @@ __global__ void __launch_bounds__(256) nvfp4_mma_kernel(
             float v = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) v += s_red[w][n][r][col];
-            OUT[static_cast<int64_t>(m) * N + row] = from_f32<scalar_t>(v * wscale);
+            v *= wscale;
+            // bias 在 fp32 里加完再取整一次;原来是 GEMM 输出先取整到 bf16、Inductor 再单独起一个 kernel 加 bias
+            if (BIAS != nullptr) v += to_f32<scalar_t>(BIAS[row]);
+            OUT[static_cast<int64_t>(m) * N + row] = from_f32<scalar_t>(v);
         }
     }
 }
@@ -1791,6 +1901,8 @@ __global__ void __launch_bounds__(RG * 256) rtr3_mma_kernel(
         for (int i = threadIdx.x; i < 2048; i += blockDim.x) s2[i] = __half22float2(__ldg(g2 + i));
     }
     __syncthreads();
+    // 查找表与上一个 kernel 无关,PDL 启动时上面的灌表与 rht128 重叠;之后才读 rht128 写的 x
+    pdl_wait();
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1911,8 +2023,10 @@ static void launch_rtr3_mma(
     const int n_blocks = (N + RG * 16 - 1) / (RG * 16);
     // PAIR 版每个 CTA 要灌 128 KB 表,常驻网格(每 SM 一个 CTA)循环处理行块;非 PAIR 版直接铺满
     const int grid = PAIR ? std::min(n_blocks, sm_count) : n_blocks;
-    rtr3_mma_kernel<scalar_t, NT, RG, PAIR><<<dim3(grid), dim3(RG * 256), SMEM, stream>>>(x, c, s, lut, o, M, N, K, WPR);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    int dev = 0;
+    cudaGetDevice(&dev);
+    launch_k(rtr3_mma_kernel<scalar_t, NT, RG, PAIR>, dim3(grid), dim3(RG * 256), SMEM, stream, use_pdl(dev),
+             x, c, s, lut, o, M, N, K, WPR);
 }
 
 // lut: PAIR ? fp16 [32768, 2] : fp16 [4096]
@@ -1955,7 +2069,8 @@ void rtr3_mma_forward(
 }
 
 void nvfp4_mma_forward(
-    torch::Tensor x, torch::Tensor qweight, torch::Tensor scales_swz, torch::Tensor w_inv_gs, torch::Tensor out
+    torch::Tensor x, torch::Tensor qweight, torch::Tensor scales_swz, torch::Tensor w_inv_gs, torch::Tensor out,
+    c10::optional<torch::Tensor> bias
 ) {
     TORCH_CHECK(x.is_cuda() && qweight.is_cuda() && scales_swz.is_cuda() && w_inv_gs.is_cuda() && out.is_cuda(), "CUDA required");
     TORCH_CHECK(x.is_contiguous() && qweight.is_contiguous() && scales_swz.is_contiguous() && out.is_contiguous(), "Contiguous required");
@@ -1969,29 +2084,45 @@ void nvfp4_mma_forward(
     TORCH_CHECK(w_inv_gs.scalar_type() == torch::kFloat32, "w_inv_gs float32");
     TORCH_CHECK(out.size(0) == M && out.size(1) == N && out.scalar_type() == x.scalar_type(), "out [M, N]");
     if (M == 0 || N == 0) return;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
+    const int dev = x.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+    const bool pdl = use_pdl(dev);
+    const bool pf = use_mma_prefetch(dev, M);
     const dim3 grid(static_cast<unsigned>(N_pad / 16));
     const uint8_t* w_ptr = reinterpret_cast<const uint8_t*>(qweight.data_ptr());
     const uint8_t* sf_ptr = reinterpret_cast<const uint8_t*>(scales_swz.data_ptr());
     const float* ws_ptr = w_inv_gs.data_ptr<float>();
-    if (x.scalar_type() == torch::kBFloat16) {
-        auto xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
-        auto op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
-        if (M <= 8) nvfp4_mma_kernel<__nv_bfloat16, 1><<<grid, 256, 0, stream>>>(xp, w_ptr, sf_ptr, ws_ptr, op, M, N, K);
-        else nvfp4_mma_kernel<__nv_bfloat16, 2><<<grid, 256, 0, stream>>>(xp, w_ptr, sf_ptr, ws_ptr, op, M, N, K);
-    } else if (x.scalar_type() == torch::kFloat16) {
-        auto xp = reinterpret_cast<const __half*>(x.data_ptr());
-        auto op = reinterpret_cast<__half*>(out.data_ptr());
-        if (M <= 8) nvfp4_mma_kernel<__half, 1><<<grid, 256, 0, stream>>>(xp, w_ptr, sf_ptr, ws_ptr, op, M, N, K);
-        else nvfp4_mma_kernel<__half, 2><<<grid, 256, 0, stream>>>(xp, w_ptr, sf_ptr, ws_ptr, op, M, N, K);
-    } else {
-        TORCH_CHECK(false, "nvfp4_mma only supports bfloat16/float16");
+    const bool has_bias = bias.has_value() && bias->defined() && bias->numel() > 0;
+    if (has_bias) {
+        TORCH_CHECK(bias->is_cuda() && bias->is_contiguous() && bias->numel() == N && bias->scalar_type() == x.scalar_type(),
+                    "bias must be a contiguous [N] tensor of the activation dtype");
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#define LAMQ_NVFP4_MMA(T)                                                                                     \
+    {                                                                                                         \
+        auto xp = reinterpret_cast<const T*>(x.data_ptr());                                                   \
+        auto op = reinterpret_cast<T*>(out.data_ptr());                                                       \
+        auto bp = has_bias ? reinterpret_cast<const T*>(bias->data_ptr()) : static_cast<const T*>(nullptr);   \
+        if (M <= 8) {                                                                                         \
+            if (pf) launch_k(nvfp4_mma_kernel<T, 1, true>, grid, dim3(256), 0, stream, pdl, xp, w_ptr, sf_ptr, ws_ptr, bp, op, M, N, K);  \
+            else launch_k(nvfp4_mma_kernel<T, 1, false>, grid, dim3(256), 0, stream, pdl, xp, w_ptr, sf_ptr, ws_ptr, bp, op, M, N, K);   \
+        } else {                                                                                              \
+            if (pf) launch_k(nvfp4_mma_kernel<T, 2, true>, grid, dim3(256), 0, stream, pdl, xp, w_ptr, sf_ptr, ws_ptr, bp, op, M, N, K);  \
+            else launch_k(nvfp4_mma_kernel<T, 2, false>, grid, dim3(256), 0, stream, pdl, xp, w_ptr, sf_ptr, ws_ptr, bp, op, M, N, K);   \
+        }                                                                                                     \
+    }
+    if (x.scalar_type() == torch::kBFloat16) LAMQ_NVFP4_MMA(__nv_bfloat16)
+    else if (x.scalar_type() == torch::kFloat16) LAMQ_NVFP4_MMA(__half)
+    else TORCH_CHECK(false, "nvfp4_mma only supports bfloat16/float16");
+#undef LAMQ_NVFP4_MMA
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("nvfp4_mma_forward", &nvfp4_mma_forward, "NVFP4 W4A16 small-M GEMM via mma.sync (M <= 16)");
+    m.def("nvfp4_mma_forward", &nvfp4_mma_forward, "NVFP4 W4A16 small-M GEMM via mma.sync (M <= 16), optional fused bias",
+          py::arg("x"), py::arg("qweight"), py::arg("scales_swz"), py::arg("w_inv_gs"), py::arg("out"),
+          py::arg("bias") = py::none());
+    m.def("set_launch_options", &set_launch_options,
+          "set_launch_options(pdl, mma_prefetch): pdl 1/0;prefetch 1/0/2(auto);-1 = 重读环境变量");
+    m.def("get_launch_options", &get_launch_options, "-> [pdl, mma_prefetch]");
     m.def("rtr3_mma_forward", &rtr3_mma_forward, "3-bit rtr3 small-M GEMM via mma.sync (M <= 16, K%256==0)");
     m.def("nvfp4_gemv_forward", &nvfp4_gemv_forward, "NVFP4 W4A16 decode GEMV on cutlass-swizzled scales");
     m.def("rht128_forward", &rht128_forward, "Warp-butterfly Block-128 RHT");

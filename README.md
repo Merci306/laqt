@@ -20,6 +20,11 @@ LookAtMyQuant 的 vLLM 插件:随机 Hadamard 旋转(RHT-128)+ 逐层真序列�
 * **lm_head 换成 Triton(MLIR)写的 W8A16 kernel(`vllm_lamq/dsl/w8a16.py`)**:nsys 显示 bf16 lm_head 占 decode
   每步 18%(5090)/ 27%(Thor)。加载时现场量化成 int8 逐行,单层 5090 快 2.0×、Thor 快 3.3×;
   端到端 Thor nvfp4 **48.9 → 55.5 tok/s**、5090 nvfp4 254.5 → 269.5;KL 只多 0.0012,PPL 不变。见 §5.6。
+* **按 AI 编译器工程师的六个阶段走了一轮**(剖析 → 图级 → 内存 → Codegen → 微架构 → 验证集成,全文见
+  [`docs/compiler_workflow.md`](docs/compiler_workflow.md)):PDL 衔接 `rht128 → mma` + 按设备的寄存器预取、
+  qkv bias 融进 GEMM 尾声(每步少 28 个 kernel)、Triton kernel 的按设备调参库(模型加载 51 s → 2.7 s / 77 s → 5.6 s)、
+  FileCheck 式 IR 回归测试;端到端 M=4/8 **5090 +2.6% / +2.3%、Thor +2.7% / +3.0%**。可选项:`LAMQ_EMBED=int8`
+  (精度不变、KV cache +2.8%)、`LAMQ_LMHEAD=nvfp4`(batch ≤ 8 快 5–11%,但 KL 0.0315 → 0.0601)。
 * 新增 `tests/test_kernels.py`(全部算子对 fp32 参考对拍)、`benchmarks/bench_linear.py`(不受 L2 污染的单层基准)、
   `benchmarks/bench_vllm_e2e.py`、`eval_ppl_kl.py`(rtr3 / nvfp4 通用)。
 
@@ -66,12 +71,23 @@ vllm serve qwen25-7b-nvfp4 --quantization lookatmyquant --dtype bfloat16 \
 | `LAMQ_RTR3_MMA=0` | 关闭 `rtr3_mma` | 开 |
 | `LAMQ_RTR3_PAIR_LUT=0` | 关闭成对查表(仅 smem ≥ 128 KB/block 的卡会启用) | 开 |
 | `LAMQ_RTR3_GEMV_MAX_M` | rtr3 GEMV 与 反量化+cuBLAS 的拐点 | 5090: 16,其余: 8 |
-| `LAMQ_LMHEAD` | `int8`:lm_head 加载后量化成 int8 逐行,走 Triton W8A16;`bf16`:保持原样 | `int8` |
+| `LAMQ_LMHEAD` | `int8`:lm_head 加载后量化成 int8 逐行,走 Triton W8A16;`nvfp4`:RHT + NVFP4,复用 `nvfp4_mma`(batch ≤ 8 时最快,精度见 `docs/compiler_workflow.md`);`int4` / `int4r`:Triton W4A16(对照用);`bf16`:保持原样 | `int8` |
+| `LAMQ_EMBED` | `int8`:embedding 表加载后量化成 int8 逐行(省 0.55 GB 显存给 KV cache) | `bf16` |
+| `LAMQ_PDL` | `rht128 → nvfp4_mma / rtr3_mma` 用 PDL 衔接(mma 先读权重 / 查找表,再等 rht128) | `1` |
+| `LAMQ_MMA_PREFETCH` | `nvfp4_mma` 寄存器双缓冲预取;`auto` = 只在 SM ≤ 96(Thor)且 M ≥ 4 时开 | `auto` |
+| `LAMQ_FUSE_BIAS` | qkv 的 bias 融进 `nvfp4_mma` 尾声(图里少一个 add kernel / 层) | `1` |
+| `LAMQ_TRITON_AUTOTUNE=1` | 不查 `vllm_lamq/dsl/pretuned.json`,强制在线 autotune(换新卡后用 `benchmarks/tune_lm_head.py` 重新生成) | 关 |
+
+注意:vLLM 的编译缓存键不含这些环境变量。会改变被追踪的计算图的开关(`LAMQ_EMBED`)插件已经记进缓存键;
+自己加新开关做 A/B 时,用 `VLLM_DISABLE_COMPILE_CACHE=1`,否则会静默加载另一种图的编译产物。
 
 ## 3. 测试
 
 ```bash
 python tests/test_kernels.py                                   # 正确性:5090 与 Thor 全部 PASS
+python tests/test_ir.py                                        # IR 级回归:张量核指令 / cp.async / 无寄存器溢出
+python benchmarks/roofline_decode.py                           # 带宽上限、每 kernel 固定开销、逐层 roofline
+python benchmarks/bench_pdl.py --fmt nvfp4                     # PDL / 预取 A/B(112 对 rht128→mma,交替测)
 python benchmarks/bench_linear.py --fmt all --ms 1,2,4,8,16     # 单层 / 7B 全部线性层
 python benchmarks/bench_vllm_e2e.py --model qwen25-7b-nvfp4 [--attn-fa4]
 python eval_ppl_kl.py --qdir qwen25-7b-nvfp4 --nvfp4-mode w4a16   # 或 w4a4;rtr3 不需要 mode
@@ -80,7 +96,9 @@ python eval_ppl_kl.py --qdir qwen25-7b-nvfp4 --nvfp4-mode w4a16   # 或 w4a4;rtr
 `test_kernels.py` 覆盖:Triton 写的 lm_head W8A16(`dsl/w8a16.py`)、`nvfp4_gemv`/`nvfp4_mma` 对 fp32 反量化参考(M=1..16、N 非 128 倍数、bf16/fp16)、
 `nvfp4_linear` 两条分支、融合量化核与 vLLM `scaled_fp4_quant` 对拍(scale ≤1 ULP、填充行清零)、
 `rtr3_gemv`/`rtr3_gemv_pair`/`rtr3_mma` 与 `rtr3_dequant + mm` 对拍、`rtr3_linear` 各分发分支(M=1..64)、
-NVFP4 LDLQ(H=I 时必须与 RTN 逐元素相同;相关 H 下代理损失 0.81× RTN)。
+NVFP4 LDLQ(H=I 时必须与 RTN 逐元素相同;相关 H 下代理损失 0.81× RTN)、Triton W4A16 与 int4r / nvfp4 lm_head、
+bias 尾声融合,以及 PDL / 预取的 4 种启动选项在 eager 与 CUDA Graph 回放下与基线**逐位**相同(链式 4 层,暴露读写竞争)。
+`test_ir.py` 是 FileCheck 思路的编译产物断言:升级 Triton / CUDA 后张量核指令换了、软件流水没了、寄存器开始溢出,数值测试发现不了,它能。
 
 ## 4. 精度(Qwen2.5-7B-Instruct,WikiText-2 test,seq_len=2048,298,862 tokens,5090)
 
@@ -230,6 +248,10 @@ FP4 比 FP8 快 1.5~1.8 倍,说明走的是原生 FP4 数据通路,不是 FP8 �
 | 16 | 658 → 333 µs(1.97×) | 7441 → 2269 µs(3.28×) |
 | 256 | 1328 → 1463 µs(0.91×,两者都到了算力上限) | 5918 → 6362 µs(0.93×) |
 
+**更正(2026-12-16)**:Thor 那一列是在 GPU 受干扰时测的。干净环境下 cuBLAS bf16 是 4640 µs(235 GB/s,上限的 89%)、
+int8 是 2171 µs,单层快 **2.1×** 而不是 3.3×;下面的端到端数据不受影响(它和 ~4.6 ms 的 bf16 lm_head 正好对得上)。
+怎么发现的、以及调参脚本为此加的"测量环境体检",见 `docs/compiler_workflow.md` §4.2。
+
 端到端(同一时段 A/B,`LAMQ_LMHEAD=bf16` vs `int8`,tok/s 聚合):
 
 | | M=1 | M=4 | M=8 | M=16 | M=32 |
@@ -251,22 +273,49 @@ Python 发射开销开始露出来。所以 5090 M=1 只拿到 +5.9%,而不是 k
 
 **图级融合 pass 的接入点**:vLLM 的 `compilation_config={"inductor_passes": {"post_grad_custom_pre_pass": "<模块.函数>"}}`
 可以把插件自己的 FX pass 挂进 Inductor 流水线,例如把 "add + RMSNorm → nvfp4_linear" 改写成一个 DSL 写的
-"add + RMSNorm + RHT" 融合 kernel。按上表它最多换来 2%~4%,暂未实现。
+"add + RMSNorm + RHT" 融合 kernel。按上表它最多换来 2%~4%,暂未实现(设计与成本模型见 `docs/compiler_workflow.md` §2.3)。
+
+### 5.7 按 AI 编译器工程师的六个阶段走一轮
+
+全文(每个阶段的问题、工具、实测、改动、没做的及原因):[`docs/compiler_workflow.md`](docs/compiler_workflow.md);原始输出在 `results/2026-12-16/`。
+
+| 阶段 | 做了什么 | 结果 |
+|---|---|---|
+| 1 剖析 | Triton 流式读测带宽上限、CUDA Graph 里每 kernel 固定开销、逐层 roofline、nsys 按衔接类型拆空泡 | 5090:每 kernel 0.7 µs × 每步 ~500 个 → 8.4% 空泡;Thor:忙碌 99.4%,线性层到字节下限 89%;5090 batch 9–16 有 1.7× 断崖 |
+| 2 图级 | 审计编译产物;qkv bias 融进 `nvfp4_mma` 尾声;RMSNorm+RHT 融合 pass 做了设计与成本模型 | 每步少 28 个 kernel;5090 e2e +1–2% |
+| 3 内存 | vLLM 显存水位;`LAMQ_EMBED=int8`;编译缓存键陷阱 | int8 embedding 精度不变、KV cache +2.8% |
+| 4 Codegen | Triton W4A16(布局协同设计、位模式反量化);NVFP4 lm_head 复用手写 kernel | Triton int4 只到 71–84% 带宽,NVFP4 头 95–98%;但 4 bit lm_head 的 KL 翻倍,只做可选项 |
+| 5 微架构 | 寄存器 / 栈帧审计;PDL + 按设备的寄存器双缓冲 | 112 对链式 5090 +1.1–1.6%、Thor +0.7–2.6% |
+| 6 验证集成 | 逐位一致的 PDL 测试、FileCheck 式 `tests/test_ir.py`、调参库 + 加载时 warmup、调参环境体检 | 模型加载 51 s → 2.7 s(5090)、77 s → 5.6 s(Thor) |
+
+端到端(同一时段,原始 → 最终默认,tok/s):5090 M=1/4/8 261.4 → 265.6 / 1008.7 → 1035.4 / 1929.2 → 1973.4(+1.6% / +2.6% / +2.3%);
+Thor 54.35 → 54.45 / 211.3 → 217.05 / 413.05 → 425.3(+0.2% / +2.7% / +3.0%)。
 
 ## 6. 目录
 
 ```text
 setup.py                      # CUDA 扩展(C++20)
 pack_hf_to_lamq.py            # 打包:marlin4 / rtr3 / nvfp4(rtn | ldlq)
-eval_ppl_kl.py                # WikiText-2 PPL / KL / Top-1(rtr3 与 nvfp4 两种数值)
-tests/test_kernels.py         # 算子正确性
+eval_ppl_kl.py                # WikiText-2 PPL / KL / Top-1(rtr3 与 nvfp4 两种数值;--lm-head / --embed 变体)
+docs/compiler_workflow.md     # 按 AI 编译器六个阶段的分析与优化(2026-12-16)
+tests/test_kernels.py         # 算子正确性(含 PDL 逐位一致、bias 融合、lm_head 变体)
+tests/test_ir.py              # IR 级回归:张量核指令 / cp.async / 寄存器溢出
 benchmarks/bench_linear.py    # 单层 / 7B 线性层合计(轮转权重,避开 L2)
-benchmarks/bench_vllm_e2e.py  # vLLM 端到端吞吐
-results/2026-12-15/           # 本次 5090 / Thor 的原始输出
+benchmarks/roofline_decode.py # 带宽上限、每 kernel 固定开销、逐层 roofline
+benchmarks/bench_pdl.py       # PDL / 预取 A/B(112 对 rht128→mma,交替测)
+benchmarks/tune_lm_head.py    # lm_head Triton kernel 调参(写回 dsl/pretuned.json)+ 各格式对比
+benchmarks/jit_startup.py     # JIT 启动耗时:autotune vs 调参库,冷 / 热缓存
+benchmarks/nsys_bubbles.py    # nsys sqlite → 按衔接类型拆 kernel 空泡
+benchmarks/bench_vllm_e2e.py  # vLLM 端到端吞吐(e2e_table.py 汇总多个 JSON)
+results/2026-12-15/           # 5090 / Thor 的原始输出(第一、二轮)
+results/2026-12-16/           # 六阶段那一轮的原始输出
 vllm_lamq/
-  plugin.py                   # vLLM QuantizationConfig + 三种 LinearMethod
+  plugin.py                   # vLLM QuantizationConfig + 三种 LinearMethod + lm_head / embedding 量化方法
   ops.py                      # torch.library 自定义算子与按 M / 设备分发
   dsl/w8a16.py                # Triton(MLIR)写的 lm_head W8A16 kernel
+  dsl/w4a16.py                # Triton W4A16(int4 g128,组内低 / 高半字节布局)
+  dsl/lm_head.py              # lm_head 各量化变体(int8 / int4 / int4r / nvfp4)
+  dsl/_tune.py, pretuned.json # 按设备 + M 桶的 Triton 配置调参库
   rtr3_codec.py               # rtr3 码本拟合、Viterbi 编码
   csrc/lamq_kernels.cu        # 全部 CUDA 内核
 ```

@@ -1,0 +1,33 @@
+GPU kernel 合计 1203.1 ms / 64 步 = 18799 us/步, 501 个 kernel/步
+  lamq nvfp4_mma(线性层)                15410.5 us/步  82.0%   112.0 个/步
+      15410.5 us/步 x112.0  void nvfp4_mma_kernel<__nv_bfloat16, (int)1, (bool)0>(const T1 *, const unsigned char *, const unsigned char *
+  lm_head(Triton W8A16)               2133.7 us/步  11.4%     1.0 个/步
+       2133.7 us/步 x  1.0  _w8a16_kernel
+  attention                            489.5 us/步   2.6%   112.9 个/步
+        258.2 us/步 x 28.4  kernel_cutlass_kernel_vllmvllm_flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__tensorptrbf1
+        120.7 us/步 x 28.0  kernel_cutlass_kernel_vllmvllm_flash_attncuteflash_fwd_combineFlashAttentionForwardCombine_object_at__tensorpt
+         64.1 us/步 x 28.4  void vllm::reshape_and_cache_flash_kernel<__nv_bfloat16, __nv_bfloat16, (vllm::Fp8KVCacheDataType)0>(const T1 
+  lamq rht128                          242.3 us/步   1.3%   112.0 个/步
+        242.3 us/步 x112.0  void rht128_warp_kernel<__nv_bfloat16>(const T1 *, const float *, T1 *, long, long, long)
+  cuBLAS/cutlass GEMM(lm_head 等)       238.1 us/步   1.3%     1.8 个/步
+        238.1 us/步 x  1.8  void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<cute::tuple<int, int, int, int>, cutlass::gem
+  RMSNorm                              123.7 us/步   0.7%    57.9 个/步
+         58.4 us/步 x 27.4  triton_red_fused_add_nvfp4_linear_rms_norm_view_2
+         58.1 us/步 x 28.4  triton_red_fused_add_nvfp4_linear_rms_norm_view_0
+          5.2 us/步 x  1.0  triton_red_fused__to_copy_embedding_nvfp4_linear_rms_norm_view_0
+  Inductor 生成的 Triton 融合核               66.3 us/步   0.4%    57.9 个/步
+         31.6 us/步 x 28.4  triton_poi_fused_add_cat_mul_neg_slice_split_with_sizes_transpose_unsqueeze_view_3
+         30.7 us/步 x 27.4  triton_poi_fused_add_cat_mul_neg_slice_split_with_sizes_transpose_unsqueeze_view_4
+          2.9 us/步 x  1.0  triton_poi_fused__to_copy_cat_mul_unsqueeze_1
+  SiLU*mul                              43.7 us/步   0.2%    28.4 个/步
+         43.7 us/步 x 28.4  triton_poi_fused_mul_nvfp4_linear_silu_slice_view_1
+  其他                                    31.8 us/步   0.2%    11.7 个/步
+          7.7 us/步 x  1.0  void at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::gpu_index_kernel<void at::native:
+          4.0 us/步 x  1.0  _compute_slot_mappings_kernel
+          3.7 us/步 x  1.0  _post_update_kernel
+  采样/logits                             11.6 us/步   0.1%     4.1 个/步
+          4.3 us/步 x  1.0  _gumbel_sample_kernel
+          3.0 us/步 x  1.0  _gather_block_tables_kernel
+          2.1 us/步 x  1.0  _get_num_sampled_and_rejected_kernel
+  lamq rht+quant                         7.2 us/步   0.0%     1.8 个/步
+          7.2 us/步 x  1.8  void rht128_nvfp4_quant_kernel<__nv_bfloat16>(const T1 *, const float *, const float *, unsigned char *, unsig

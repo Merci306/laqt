@@ -1,0 +1,22 @@
+=== NVIDIA Thor (sm110) | lm_head N=152064 K=3584 ===
+  w8a16 M=  1(桶  16):autotune 24 个候选用了    3.7 s → BLOCK_N: 128, BLOCK_K: 256, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  w8a16 M= 17(桶  32):autotune 24 个候选用了    3.0 s → BLOCK_N: 64, BLOCK_K: 256, num_warps: 8, num_ctas: 1, num_stages: 4, maxnreg: None
+  w8a16 M= 33(桶  64):autotune 24 个候选用了    2.5 s → BLOCK_N: 64, BLOCK_K: 128, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  w8a16 M= 65(桶 128):autotune 24 个候选用了    1.4 s → BLOCK_N: 256, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M=  1(桶  16):autotune 18 个候选用了    2.4 s → BLOCK_N: 256, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M= 17(桶  32):autotune 18 个候选用了    2.6 s → BLOCK_N: 256, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M= 33(桶  64):autotune 18 个候选用了    2.6 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  w4a16 M= 65(桶 128):autotune 18 个候选用了    2.7 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+
+写回调参库(kernel 运行时按设备 + M 桶查这张表,查到就不再 autotune):
+  w8a16 sm110: {16: (128, 256, 4, 4), 32: (64, 256, 8, 4), 64: (64, 128, 4, 4), 128: (256, 128, 8, 3)} → /home/net/laqt/vllm_lamq/dsl/pretuned.json
+  w4a16 sm110: {16: (256, 128, 4, 3), 32: (256, 128, 4, 3), 64: (128, 128, 4, 4), 128: (128, 128, 4, 3)} → /home/net/laqt/vllm_lamq/dsl/pretuned.json
+
+字节:bf16 1090 MB | int8 546 MB | int4 g128 281 MB | nvfp4 307 MB
+   M |     bf16 |     int8   GB/s |     int4   GB/s | int4+rht |    nvfp4   GB/s |    量化误差 int8    int4   int4r   nvfp4
+   1 | 4640.0us | 2170.6us    251 | 1269.7us    221 | 1259.6us | 1230.0us    249 |     8.74e-03 1.17e-01 1.17e-01 9.51e-02
+   4 | 4439.6us | 2173.5us    251 | 1279.0us    220 | 1270.6us | 1230.7us    249 |     8.76e-03 1.17e-01 1.17e-01 9.50e-02
+   8 | 4649.5us | 2110.1us    259 | 1234.8us    228 | 1289.1us | 1216.3us    252 |     8.76e-03 1.17e-01 1.17e-01 9.52e-02
+  16 | 4387.7us | 2165.8us    252 | 1285.9us    219 | 1250.3us | 2449.7us    125 |     8.76e-03 1.17e-01 1.17e-01 9.52e-02
+  64 | 4460.6us | 2196.8us    248 | 2119.2us    133 | 2115.2us | 9624.6us     32 |     8.76e-03 1.17e-01 1.17e-01 9.52e-02
+ 256 | 4615.9us | 4669.0us    117 | 9768.6us     29 | 9756.6us | 38847.1us      8 |     8.76e-03 1.17e-01 1.17e-01 9.52e-02

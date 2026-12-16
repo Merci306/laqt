@@ -1,0 +1,21 @@
+=== NVIDIA Thor (sm110) | lm_head N=152064 K=3584 ===
+  w8a16 M=  1(桶  16):autotune 24 个候选用了   12.0 s → BLOCK_N: 128, BLOCK_K: 256, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  w8a16 M= 17(桶  32):autotune 24 个候选用了   14.3 s → BLOCK_N: 64, BLOCK_K: 256, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 33(桶  64):autotune 24 个候选用了   19.9 s → BLOCK_N: 128, BLOCK_K: 256, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w8a16 M= 65(桶 128):autotune 24 个候选用了   23.5 s → BLOCK_N: 128, BLOCK_K: 128, num_warps: 8, num_ctas: 1, num_stages: 3, maxnreg: None
+  w4a16 M=  1(桶  16):autotune 18 个候选用了    9.7 s → BLOCK_N: 128, num_warps: 8, num_ctas: 1, num_stages: 5, maxnreg: None
+  w4a16 M= 17(桶  32):autotune 18 个候选用了   11.0 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 5, maxnreg: None
+  w4a16 M= 33(桶  64):autotune 18 个候选用了   14.7 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 4, maxnreg: None
+  w4a16 M= 65(桶 128):autotune 18 个候选用了   21.7 s → BLOCK_N: 128, num_warps: 4, num_ctas: 1, num_stages: 3, maxnreg: None
+
+写回调参库(kernel 运行时按设备 + M 桶查这张表,查到就不再 autotune):
+  w8a16 sm110: {16: (128, 256, 4, 4), 32: (64, 256, 8, 3), 64: (128, 256, 8, 3), 128: (128, 128, 8, 3)} → /home/net/laqt/vllm_lamq/dsl/pretuned.json
+  w4a16 sm110: {16: (128, 128, 8, 5), 32: (128, 128, 4, 5), 64: (128, 128, 4, 4), 128: (128, 128, 4, 3)} → /home/net/laqt/vllm_lamq/dsl/pretuned.json
+
+字节:bf16 1090 MB | int8 546 MB | int4 g128 281 MB
+   M |     bf16 |     int8   GB/s |     int4   GB/s | int4+rht | int4/int8 |    量化误差 int8    int4   int4r
+   1 | 7505.7us | 2301.3us    237 | 2863.5us     98 | 2953.8us |     0.80× |     8.74e-03 1.17e-01 1.17e-01
+   4 | 7442.9us | 2249.1us    243 | 2873.6us     98 | 2970.0us |     0.78× |     8.76e-03 1.17e-01 1.17e-01
+  16 | 7329.6us | 2259.7us    241 | 2868.9us     98 | 2969.3us |     0.79× |     8.75e-03 1.17e-01 1.17e-01
+  64 | 7211.5us | 2344.0us    233 | 2720.2us    103 | 2811.9us |     0.86× |     8.75e-03 1.17e-01 1.17e-01
+ 256 | 5923.2us | 6292.8us     87 | 10033.5us     28 | 10093.8us |     0.63× |     8.76e-03 1.17e-01 1.17e-01
